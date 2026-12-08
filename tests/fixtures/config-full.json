@@ -1,0 +1,15 @@
+{
+  "language": "en",
+  "theme": "auto",
+  "default_name": "{folder}",
+  "default_limits_key": "{name}",
+  "title_pattern": "Open the brief {file}",
+  "extra_dirs": ["%LOCALAPPDATA%\\claude-extra"],
+  "accounts": [
+    { "path": "%USERPROFILE%\\.claude-work", "name": "Work", "kind": "subscription" },
+    { "path": "%USERPROFILE%\\.claude-billing", "name": "API", "kind": "api", "monthly_budget_usd": 50, "order": 1 },
+    { "path": "%USERPROFILE%\\.claude", "name": "{email} (personal)", "limits_key": "personal",
+      "order": 10, "watch": false, "auto_select": false }
+  ],
+  "show_costs": true
+}

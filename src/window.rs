@@ -1,0 +1,3347 @@
+// The TrayHawk window (Win32 without crates).
+// Left: accounts with their usage limits (5 hours and 7 days) and their sessions of the last 3 days. Right: the live timeline of the selected session.
+// Files are checked once per second, drawing happens only on change. Read only, nothing is written.
+use crate::accounts::{display_order, find_accounts, EmailCache};
+use crate::config::{self, Config, ThemeSetting};
+use crate::costs::{self, CostReport, CostWorker, Summary};
+use crate::data::*;
+use crate::draw::{self, *};
+use crate::ffi::*;
+use crate::hooks::{self, EventLog, Wait};
+use crate::i18n::{self, Key, Lang};
+use crate::limits::{self, LimitWindow, Limits, StatusFile};
+use crate::scrollbar::{self, BarState, Metrics, ScrollState};
+use crate::search::{self, EditKey, Search, SearchWorker};
+use crate::setup;
+use crate::thumbnails::{self, Decoder, Request, ThumbCache};
+use crate::tray_menu::{self, MenuCmd, MenuItem};
+use crate::tray_toggle::{Action as TrayAction, TrayToggle};
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+
+const CLASS_NAME: &str = "TrayHawk";
+const TEST_CLASS_NAME: &str = "TrayHawkTest";
+const APP_NAME: &str = "TrayHawk";
+const TIMER_TICK: usize = 1;
+const TIMER_SNAPSHOT: usize = 2;
+const TIMER_SCROLL_REPEAT: usize = 3;
+const WM_TRAY: u32 = WM_APP + 1;
+/// A worker thread finished a thumbnail.
+const WM_THUMBNAIL: u32 = WM_APP + 2;
+/// The cost worker counted new transcript lines.
+const WM_COSTS: u32 = WM_APP + 3;
+/// The search worker found sessions or finished (window message).
+const WM_SEARCH: u32 = WM_APP + 4;
+const HTCLIENT: u32 = 1;
+const DT_EDITCONTROL: u32 = 0x2000;
+const DT_EXPANDTABS: u32 = 0x0040;
+/// Opened in the browser by a click on the "limits off" hint (the app itself never uses the network).
+const LIMITS_DOCS_URL: &str = "https://github.com/AndryRoby/trayhawk/blob/main/docs/limits.md";
+/// A limit value older than this is drawn faint.
+const LIMIT_STALE_S: i64 = 6 * 3600;
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// A click on the tray icon toggles the window (crate::tray_toggle); kept outside App so it also works during a nested message.
+    static TOGGLE: RefCell<TrayToggle> = RefCell::new(TrayToggle::default());
+}
+
+/// The tray icon is wanted (normal run, not a snapshot); the timer adds it again when it is missing.
+static TRAY_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The "TaskbarCreated" message Explorer broadcasts after it restarts (0 until registered).
+static WM_TASKBARCREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Monotonic time in ms for the tray toggle.
+fn ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Shows the window (even minimized or hidden) and brings it to the front.
+unsafe fn show_window_front(h: HWND) {
+    ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
+    SetForegroundWindow(h);
+}
+
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
+}
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+struct Fonts {
+    title: Font,
+    text: Font,
+    bold: Font,
+    small: Font,
+    small_bold: Font,
+    icons: Font,
+    icons_small: Font,
+}
+
+impl Fonts {
+    fn new(scale: f32) -> Fonts {
+        let p = |v: f32| (v * scale).round() as i32;
+        Fonts {
+            title: Font::new(p(20.0), FW_SEMIBOLD),
+            text: Font::new(p(14.0), FW_NORMAL),
+            bold: Font::new(p(14.0), FW_SEMIBOLD),
+            small: Font::new(p(12.0), FW_NORMAL),
+            small_bold: Font::new(p(12.0), FW_SEMIBOLD),
+            icons: draw::icon_font(p(16.0), false),
+            icons_small: draw::icon_font(p(13.0), false),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Hit {
+    Session(PathBuf),
+    Expand(String),
+    /// A link opened in the default browser.
+    Link(String),
+}
+
+/// How many sessions of an account are shown without expanding.
+const COLLAPSED_SESSIONS: usize = 5;
+
+pub struct Options {
+    pub snapshot: Option<PathBuf>,
+    pub width: i32,
+    pub height: i32,
+    pub dark: Option<bool>,
+    /// Test window: select the session whose title contains this text.
+    pub session: Option<String>,
+    /// Test window: scroll to the last step whose text contains this text.
+    pub row: Option<String>,
+    /// After Windows start (--tray): no window is shown, only the tray icon; a click shows it, the next one hides it.
+    pub tray_only: bool,
+    /// Settings file (--config, otherwise %APPDATA%\TrayHawk\config.json); None = defaults without a file.
+    pub config: Option<PathBuf>,
+    /// Language forced from the command line (--lang), otherwise the `language` setting decides.
+    pub lang: Option<Lang>,
+    /// Test snapshot only: how both scrollbars look (hover: both; drag: the right one dragged, the left one under the mouse).
+    pub scrollbar: Option<BarState>,
+    /// Test snapshot only: scroll position of both panels in percent of their maximum (auto-follow off).
+    pub scroll: Option<i32>,
+    /// --demo: made-up accounts and sessions (crate::demo); the real home, CLAUDE_CONFIG_DIR, settings file and data
+    /// folder are never read.
+    pub demo: Option<crate::demo::DemoEnv>,
+    /// --demo --test-instance: a normal window with a tray icon, but of the class TrayHawkTest (tools find it there).
+    pub test_instance: bool,
+    /// Test snapshot only: the search field is open with this text (--snapshot-search).
+    pub search: Option<String>,
+    /// Test snapshot only: open the settings window and take the snapshot of it.
+    pub settings: bool,
+}
+
+/// The class of the interactive demo: it never meets a running TrayHawk.
+const DEMO_CLASS_NAME: &str = "TrayHawkDemo";
+
+/// What a press of the left button started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseDown {
+    /// The thumb is dragged: capture the mouse.
+    Drag,
+    /// The track is held: capture the mouse and repeat page steps by a timer.
+    Repeat,
+    /// A click on the content changed something.
+    Redraw,
+    Nothing,
+}
+
+/// One of the two scrolled panels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panel {
+    Left,
+    Right,
+}
+
+/// Delay before a held click on the track repeats, then the repeat interval (as the Windows scrollbar).
+const REPEAT_FIRST_MS: u32 = 400;
+const REPEAT_NEXT_MS: u32 = 50;
+/// Scroll line in logical px: the wheel moves `wheel_lines` of these per notch, the arrow keys use KEY_LINE.
+const WHEEL_LINE: f32 = 20.0;
+const KEY_LINE: f32 = 40.0;
+/// Width of the area where a scrollbar can be grabbed (the drawn bar is 3 to 8 logical px).
+const SCROLL_HIT_W: f32 = 16.0;
+/// Smallest thumb height in logical px.
+const MIN_THUMB: f32 = 32.0;
+
+/// Key of a thumbnail's size (step); the row height is recomputed by it when the thumbnail is read.
+fn image_id(o: &ImageRef) -> String {
+    format!("{}|{}", o.id, o.file)
+}
+
+/// Key of a step and its source (transcript line or disk); the original image size is remembered under it.
+fn source_key(o: &ImageRef) -> String {
+    match &o.transcript {
+        Some((p, pos)) => format!("{}|{}@{}", image_id(o), p.display(), pos),
+        None => format!("{}|disk", image_id(o)),
+    }
+}
+
+/// Key of a thumbnail in memory: step, source and frame size.
+fn thumb_key(o: &ImageRef, (w, h): (u32, u32)) -> String {
+    format!("{}|{w}x{h}", source_key(o))
+}
+
+/// A thumbnail error (image missing, unreadable) is retried after this time.
+const THUMB_RETRY_S: i64 = 60;
+
+struct App {
+    hwnd: HWND,
+    scale: f32,
+    theme: Theme,
+    fonts: Fonts,
+    /// USERPROFILE and CLAUDE_CONFIG_DIR, read once at start (None when missing or empty).
+    home: Option<PathBuf>,
+    env_config_dir: Option<PathBuf>,
+    /// Settings, their file, its change time (checked every tick) and the error of the last read.
+    config: Config,
+    config_path: Option<PathBuf>,
+    config_mtime: Option<std::time::SystemTime>,
+    config_error: Option<String>,
+    emails: EmailCache,
+    accounts: Vec<Account>,
+    accounts_refreshed: i64,
+    csv_mtime: Option<std::time::SystemTime>,
+    /// Limits from the CSV log of the settings by account key, and the status line files of the data folder.
+    csv_limits: HashMap<String, Limits>,
+    status_files: HashMap<String, StatusFile>,
+    /// TRAYHAWK_DATA_DIR, otherwise %LOCALAPPDATA%\TrayHawk (read once at start).
+    data_dir: Option<PathBuf>,
+    scanner: Scanner,
+    sessions: Vec<Session>,
+    last_activity: Vec<Option<i64>>,
+    selected: Option<PathBuf>,
+    timeline: Option<Timeline>,
+    row_heights: Vec<i32>,
+    row_heights_key: (i32, u32),
+    /// Scrolling of the account list (left) and the timeline (right) with their scrollbars.
+    left: ScrollState,
+    right: ScrollState,
+    follow_end: bool,
+    /// The thumb of this panel is dragged, grabbed this many px below its top (mouse captured).
+    drag: Option<(Panel, i32)>,
+    /// The track of this panel is held: a page step repeats by a timer (mouse captured).
+    repeat: Option<Panel>,
+    /// Panel of the arrow and page keys: the last one clicked or scrolled with the wheel.
+    focus_panel: Panel,
+    /// Lines per wheel notch (Windows setting, -1 = a page).
+    wheel_lines: i32,
+    /// TrackMouseEvent asked for WM_MOUSELEAVE.
+    tracking_mouse: bool,
+    /// Test snapshot: scrollbar look and scroll position in percent of the maximum (--snapshot-scrollbar, --snapshot-scroll).
+    snapshot_bar: Option<BarState>,
+    snapshot_scroll: Option<i32>,
+    /// Drawing surface kept between paints (dragging repaints many times a second); replaced on a size change.
+    canvas: Option<Canvas>,
+    hits_left: Vec<(Rect, Hit)>,
+    expanded: HashSet<String>,
+    watcher: Watcher,
+    signature: u64,
+    tray: bool,
+    icon: HICON,
+    snapshot: Option<PathBuf>,
+    width: i32,
+    height: i32,
+    /// Image thumbnails: decoded off the window thread, memory of downscaled thumbnails (at most 64 MB).
+    decoder: Option<Decoder>,
+    thumb_cache: ThumbCache,
+    /// Original image size by step and source (kept after a thumbnail is evicted from memory, so the row height does not jump).
+    image_sizes: HashMap<String, (u32, u32)>,
+    /// Thumbnails that cannot be shown (thumbnail key to error and attempt time).
+    thumb_errors: HashMap<String, (thumbnails::ThumbError, i64)>,
+    /// Steps whose thumbnail was read: recompute the row height.
+    changed_images: HashSet<String>,
+    hits_thumbs: Vec<(Rect, ImageRef)>,
+    target_session: Option<String>,
+    target_row: Option<String>,
+    snapshot_wait: u32,
+    /// Scroll anchor when the user scrolled up: (sequence number of the first visible row, offset inside it).
+    /// A change of heights (a thumbnail read, agent rows reordered) then does not move the content under the eyes.
+    anchor: Option<(u64, i32)>,
+    /// Tokens and API-equivalent cost: the worker thread (only with show_costs), its last report and a counter of reports.
+    costs: Option<CostWorker>,
+    cost_report: Option<CostReport>,
+    costs_version: u64,
+    /// Language forced by --lang; wins over the settings.
+    lang_override: Option<Lang>,
+    /// Waiting states from the hook events (<data>\events).
+    events: EventLog,
+    /// When the window started (ms): older waits get no balloon.
+    started_ms: i64,
+    /// Waits already announced: (account id, session id, since).
+    announced: HashSet<(String, String, i64)>,
+    /// The session of the last waiting balloon: a click on the balloon selects it.
+    pending_balloon_session: Option<PathBuf>,
+    /// Number of waiting sessions in the tray tip.
+    tip_waiting: usize,
+    /// --demo: made-up data, the "Enable limits and alerts" submenu is grayed; the root of the demo folder.
+    demo: Option<PathBuf>,
+    /// How often the icon was added again after Explorer restarted (TaskbarCreated).
+    tray_adds: u32,
+    /// Search (Ctrl+F): the field and its results, the worker reading the step texts (started on the first search),
+    /// the session paths of the last request, a row to scroll to, F3 direction after a session change, a pending
+    /// high surrogate of WM_CHAR.
+    search: Search,
+    search_worker: Option<SearchWorker>,
+    search_paths: Vec<PathBuf>,
+    search_jump: Option<usize>,
+    search_backward: bool,
+    high_surrogate: Option<u16>,
+}
+
+/// How a session row looks: a wait wins over running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowState {
+    Approval,
+    Reply,
+    Running,
+    Done,
+}
+
+fn row_state(running: bool, wait: Option<Wait>) -> RowState {
+    match (wait, running) {
+        (Some(Wait::Approval), _) => RowState::Approval,
+        (Some(Wait::Reply), _) => RowState::Reply,
+        (None, true) => RowState::Running,
+        (None, false) => RowState::Done,
+    }
+}
+
+/// A session that waits now, for the balloon decision.
+struct WaitNotice {
+    account_id: String,
+    session_id: String,
+    since_ms: i64,
+    wait: Wait,
+    watch: bool,
+    account: String,
+    title: String,
+    path: PathBuf,
+}
+
+/// Balloon texts for waits that began after the window started, once per wait, on watched accounts, when
+/// "notifications.waiting" is on. Returns (text, session path).
+fn waiting_balloons(items: &[WaitNotice], started_ms: i64, enabled: bool, announced: &mut HashSet<(String, String, i64)>) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    for w in items {
+        if !enabled || !w.watch || w.since_ms <= started_ms {
+            continue;
+        }
+        if announced.insert((w.account_id.clone(), w.session_id.clone(), w.since_ms)) {
+            let key = if w.wait == Wait::Approval { Key::BalloonWaitingApproval } else { Key::BalloonWaitingReply };
+            out.push((i18n::trf(key, &[&w.account, &w.title]), w.path.clone()));
+        }
+    }
+    out
+}
+
+/// "waiting for approval · 3 min" (None without a wait).
+fn wait_text(wait: Option<(Wait, i64)>, t: i64) -> Option<String> {
+    let (w, since_ms) = wait?;
+    let key = if w == Wait::Approval { Key::WaitingApproval } else { Key::WaitingReply };
+    Some(format!("{} · {}", i18n::tr(key), duration((t - since_ms.div_euclid(1000)).max(0))))
+}
+
+/// The tray tip: "TrayHawk", or "TrayHawk: 2 waiting".
+fn tip_text(waiting: usize) -> String {
+    if waiting == 0 {
+        APP_NAME.to_string()
+    } else {
+        i18n::trf(Key::TipWaiting, &[&waiting.to_string()])
+    }
+}
+
+impl App {
+    /// Sets the language of all texts from --lang or the settings (auto = the Windows display language).
+    fn apply_language(&self) {
+        i18n::set_lang(self.lang_override.unwrap_or_else(|| i18n::resolve(self.config.language)));
+    }
+
+    fn new(hwnd: HWND, scale: f32, v: &Options, icon: HICON) -> App {
+        // the demo brings its own settings, home and data folder; nothing real is read
+        let config_path = if v.demo.is_some() { None } else { v.config.clone() };
+        let (config, config_error) = match &v.demo {
+            Some(d) => (d.config.clone(), None),
+            None => config_path.as_deref().map(config::load).unwrap_or_default(),
+        };
+        let config_mtime = config_path.as_deref().and_then(file_mtime);
+        // --dark and --light win over the settings
+        let dark = v.dark.or(match config.theme {
+            ThemeSetting::Light => Some(false),
+            ThemeSetting::Dark => Some(true),
+            ThemeSetting::Auto => None,
+        });
+        let theme = match dark {
+            Some(t) => Theme::new(t, accent_color().map(from_cref)),
+            None => Theme::from_windows(),
+        };
+        let env_dir = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let mut scanner = Scanner::default();
+        scanner.set_title_pattern(config.title_pattern.as_deref());
+        let mut search = Search::default();
+        if let Some(q) = &v.search {
+            search.open();
+            search.edit.insert(q);
+            search.set_query();
+        }
+        App {
+            hwnd,
+            scale,
+            theme,
+            fonts: Fonts::new(scale),
+            home: match &v.demo {
+                Some(d) => Some(d.home.clone()),
+                None => env_dir("USERPROFILE"),
+            },
+            env_config_dir: if v.demo.is_some() { None } else { env_dir("CLAUDE_CONFIG_DIR") },
+            config,
+            config_path,
+            config_mtime,
+            config_error,
+            emails: EmailCache::default(),
+            accounts: Vec::new(),
+            accounts_refreshed: 0,
+            csv_mtime: None,
+            csv_limits: HashMap::new(),
+            status_files: HashMap::new(),
+            data_dir: match &v.demo {
+                Some(d) => Some(d.data.clone()),
+                None => limits::data_dir(),
+            },
+            scanner,
+            sessions: Vec::new(),
+            last_activity: Vec::new(),
+            selected: None,
+            timeline: None,
+            row_heights: Vec::new(),
+            row_heights_key: (0, 0),
+            // a snapshot of the hover or drag look shows the left bar under the mouse and the right one as asked
+            left: ScrollState {
+                state: if matches!(v.scrollbar, Some(BarState::Hover | BarState::Drag)) { BarState::Hover } else { BarState::Rest },
+                ..Default::default()
+            },
+            right: ScrollState { state: v.scrollbar.unwrap_or_default(), ..Default::default() },
+            follow_end: v.scroll.is_none(),
+            drag: None,
+            repeat: None,
+            focus_panel: Panel::Right,
+            wheel_lines: if hwnd == 0 { 3 } else { wheel_scroll_lines() },
+            tracking_mouse: false,
+            snapshot_bar: v.scrollbar,
+            snapshot_scroll: v.scroll.map(|p| p.clamp(0, 100)),
+            canvas: None,
+            hits_left: Vec::new(),
+            expanded: HashSet::new(),
+            watcher: Watcher::default(),
+            signature: 0,
+            tray: false,
+            icon,
+            snapshot: v.snapshot.clone(),
+            width: 0,
+            height: 0,
+            decoder: None,
+            thumb_cache: ThumbCache::new(thumbnails::MAX_MEMORY),
+            image_sizes: HashMap::new(),
+            thumb_errors: HashMap::new(),
+            changed_images: HashSet::new(),
+            hits_thumbs: Vec::new(),
+            target_session: v.session.clone(),
+            target_row: v.row.clone(),
+            snapshot_wait: 0,
+            anchor: None,
+            costs: None,
+            cost_report: None,
+            costs_version: 0,
+            lang_override: v.lang,
+            events: EventLog::default(),
+            started_ms: now().saturating_mul(1000),
+            announced: HashSet::new(),
+            pending_balloon_session: None,
+            tip_waiting: 0,
+            demo: v.demo.as_ref().map(|d| d.root.clone()),
+            tray_adds: 0,
+            search,
+            search_worker: None,
+            search_paths: Vec::new(),
+            search_jump: None,
+            search_backward: false,
+            high_surrogate: None,
+        }
+    }
+
+    // --- Search (Ctrl+F) ---
+
+    /// Sends the current query to the worker for the listed sessions (or nothing without a query).
+    fn search_request(&mut self) {
+        self.search_paths = self.sessions.iter().map(|s| s.path.clone()).collect();
+        if !self.search.active() {
+            return;
+        }
+        let list: Vec<(PathBuf, Vec<PathBuf>)> = self.sessions.iter().map(|s| (s.path.clone(), s.agents.clone())).collect();
+        let (hwnd, version) = (self.hwnd, self.search.version);
+        self.search_worker.get_or_insert_with(|| SearchWorker::start(hwnd, WM_SEARCH)).request(version, &self.search.query, list);
+    }
+
+    /// The text of the field changed.
+    fn search_changed(&mut self) {
+        self.search.set_query();
+        self.search_request();
+    }
+
+    /// The list of sessions changed while searching: search the new list.
+    fn search_sessions_changed(&mut self) {
+        if self.search.active() && self.sessions.iter().map(|s| &s.path).ne(self.search_paths.iter()) {
+            self.search.set_query();
+            self.search_request();
+        }
+    }
+
+    /// Results of the worker (WM_SEARCH); true when something changed.
+    fn take_search(&mut self) -> bool {
+        match self.search_worker.as_ref().map(|w| w.take()) {
+            Some((v, found, done)) if !found.is_empty() || (done && !self.search.done) => self.search.accept(v, found, done),
+            _ => false,
+        }
+    }
+
+    /// Matching rows of the selected timeline (recomputed when the timeline or the query changed). A new query or
+    /// session jumps to its first match (the last one after Shift+F3).
+    fn update_search_rows(&mut self) {
+        if !self.search.active() {
+            return;
+        }
+        let Some(tl) = self.timeline.as_ref() else { return };
+        let key = (tl.path.clone(), tl.version, tl.rows.len(), self.search.version);
+        if self.search.rows_key.as_ref() == Some(&key) {
+            return;
+        }
+        let fresh = self.search.rows_key.as_ref().is_none_or(|k| k.0 != key.0 || k.3 != key.3);
+        self.search.rows_in(tl.rows.iter().map(|r| r.step.text.as_str()));
+        self.search.rows_key = Some(key);
+        if fresh && self.search.current.is_none() {
+            self.search_jump = self.search.step(!self.search_backward);
+        }
+        self.search_backward = false;
+    }
+
+    /// F3 and Shift+F3: the next or previous matching step; without one in this session the next matching session.
+    fn search_step(&mut self, forward: bool) {
+        self.update_search_rows();
+        if !self.search.rows.is_empty() {
+            self.search_jump = self.search.step(forward);
+            return;
+        }
+        let found: Vec<PathBuf> = self
+            .sessions
+            .iter()
+            .filter(|s| search::session_visible(&s.title, &s.path, &self.search.query, &self.search.hits, false))
+            .map(|s| s.path.clone())
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        let at = self.selected.as_ref().and_then(|p| found.iter().position(|f| f == p));
+        let n = found.len();
+        let next = match at {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None => 0,
+        };
+        if self.selected.as_ref() != Some(&found[next]) {
+            self.search_backward = !forward;
+            self.select(found[next].clone());
+            self.tick();
+            self.update_search_rows();
+        }
+    }
+
+    /// Keys of the search; true when the key belongs to it (the window redraws).
+    fn search_key(&mut self, vk: usize, ctrl: bool, shift: bool) -> bool {
+        const VK_F: usize = 0x46;
+        const VK_V: usize = 0x56;
+        if ctrl && vk == VK_F {
+            self.search.open();
+            self.search_request();
+            return true;
+        }
+        if vk == VK_F3 {
+            if !self.search.open {
+                self.search.open();
+                self.search_request();
+            }
+            self.search_step(!shift);
+            return true;
+        }
+        if !self.search.open {
+            return false;
+        }
+        let edit = match vk {
+            VK_ESCAPE => {
+                self.search.close();
+                self.search_request();
+                return true;
+            }
+            VK_RETURN => {
+                self.search_step(!shift);
+                return true;
+            }
+            VK_V if ctrl => {
+                if let Some(s) = clipboard_text(self.hwnd) {
+                    if self.search.edit.insert(&s) {
+                        self.search_changed();
+                    }
+                }
+                return true;
+            }
+            VK_BACK if ctrl => EditKey::CtrlBack,
+            VK_BACK => EditKey::Back,
+            VK_DELETE => EditKey::Delete,
+            VK_LEFT if ctrl => EditKey::CtrlLeft,
+            VK_LEFT => EditKey::Left,
+            VK_RIGHT if ctrl => EditKey::CtrlRight,
+            VK_RIGHT => EditKey::Right,
+            VK_HOME => EditKey::Home,
+            VK_END => EditKey::End,
+            _ => return false,
+        };
+        let before = self.search.edit.text.clone();
+        self.search.edit.key(edit);
+        if self.search.edit.text != before {
+            self.search_changed();
+        }
+        true
+    }
+
+    /// A typed character (WM_CHAR, UTF-16 with surrogate pairs); control characters are ignored.
+    fn search_char(&mut self, unit: u16) -> bool {
+        if !self.search.open {
+            return false;
+        }
+        let units = match (self.high_surrogate.take(), unit) {
+            (_, 0xD800..=0xDBFF) => {
+                self.high_surrogate = Some(unit);
+                return false;
+            }
+            (Some(h), 0xDC00..=0xDFFF) => vec![h, unit],
+            (_, u) => vec![u],
+        };
+        let s: String = char::decode_utf16(units).filter_map(Result::ok).collect();
+        if self.search.edit.insert(&s) {
+            self.search_changed();
+            return true;
+        }
+        false
+    }
+
+    /// Explorer restarted (TaskbarCreated): the old icon is gone, add it again.
+    fn on_taskbar_created(&mut self) {
+        self.tray = false;
+        self.add_tray();
+        self.tray_adds += 1;
+    }
+
+    /// The accounts of the tray submenu with their state in settings.json (read when the menu opens; never in the demo).
+    fn menu_accounts(&self) -> Vec<tray_menu::MenuAccount> {
+        self.accounts
+            .iter()
+            .map(|u| {
+                let st = if self.demo.is_none() { self.data_dir.as_deref().map(|d| setup::status(&u.dir, d)) } else { None };
+                tray_menu::MenuAccount {
+                    name: u.name.clone(),
+                    dir: u.dir.clone(),
+                    on: st.as_ref().is_some_and(setup::SetupStatus::has_ours),
+                    partial: matches!(st, Some(setup::SetupStatus::Partial(_))),
+                }
+            })
+            .collect()
+    }
+
+    /// The folder "Open config folder" opens: the folder of the settings file (in the demo the demo folder).
+    fn config_folder(&self) -> Option<PathBuf> {
+        match &self.demo {
+            Some(root) => Some(root.clone()),
+            None => self.config_path.as_deref().and_then(Path::parent).map(Path::to_path_buf),
+        }
+    }
+
+    /// What the session waits for now and since when (ms), from the hook events. None without hooks.
+    fn session_wait(&self, s: &Session, t: i64) -> Option<(Wait, i64)> {
+        let id = &self.accounts.get(s.account)?.id;
+        let sid = s.path.file_stem()?.to_string_lossy();
+        let w = self.events.get(id, &sid)?;
+        hooks::effective_wait(w, s.end, t).map(|k| (k, w.since_ms))
+    }
+
+    /// Starts or stops the cost worker by show_costs and hands it the account folders (a window is needed for its messages).
+    fn update_cost_worker(&mut self) {
+        if !self.config.show_costs || self.hwnd == 0 {
+            if self.costs.take().is_some() || self.cost_report.is_some() {
+                self.cost_report = None;
+                self.costs_version += 1;
+            }
+            return;
+        }
+        let dirs: Vec<PathBuf> = self.accounts.iter().map(|u| u.dir.clone()).collect();
+        self.costs.get_or_insert_with(|| CostWorker::start(self.hwnd, WM_COSTS)).set_accounts(&dirs);
+    }
+
+    /// Takes a new report from the cost worker; true when there was one.
+    fn take_costs(&mut self) -> bool {
+        match self.costs.as_ref().and_then(|c| c.take()) {
+            Some(r) => {
+                self.cost_report = Some(r);
+                self.costs_version += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Costs of an account (None while the first count runs or with show_costs off).
+    fn account_costs(&self, u: &Account) -> Option<&costs::AccountCosts> {
+        self.cost_report.as_ref().and_then(|r| r.get(&u.dir))
+    }
+
+    /// Costs of a session (main transcript and its agents).
+    fn session_costs(&self, sess: &Session) -> Option<&Summary> {
+        self.accounts.get(sess.account).and_then(|u| self.account_costs(u)).and_then(|c| c.sessions.get(&sess.path))
+    }
+
+    /// Height of the right panel header: one more line with the token detail when costs are shown.
+    fn right_head_h(&self) -> i32 {
+        self.dp(if self.config.show_costs { 102.0 } else { 84.0 })
+    }
+
+    /// Largest thumbnail at this scale (360 × 240 logical px).
+    fn thumb_frame(&self) -> (u32, u32) {
+        (self.dp(thumbnails::MAX_WIDTH).max(1) as u32, self.dp(thumbnails::MAX_HEIGHT).max(1) as u32)
+    }
+
+    /// Original image size for the step's current source; until the transcript is read, an estimate from disk (the same image).
+    fn image_size(&self, o: &ImageRef) -> Option<(u32, u32)> {
+        self.image_sizes.get(&source_key(o)).or_else(|| self.image_sizes.get(&format!("{}|disk", image_id(o)))).copied()
+    }
+
+    /// Size of the thumbnail in a row: by the known size, otherwise the whole frame (until it is read).
+    fn thumb_size(&self, o: &ImageRef) -> (i32, i32) {
+        let frame = self.thumb_frame();
+        match self.image_size(o) {
+            Some((w, h)) => {
+                let (w, h) = thumbnails::thumb_dims(w, h, frame.0, frame.1);
+                (w as i32, h as i32)
+            }
+            None => (frame.0 as i32, frame.1 as i32),
+        }
+    }
+
+    /// Height of the thumbnail in a row; a quiet error text is only one line.
+    fn thumb_height(&self, o: &ImageRef) -> i32 {
+        if self.thumb_errors.contains_key(&thumb_key(o, self.thumb_frame())) {
+            return self.dp(18.0);
+        }
+        self.thumb_size(o).1
+    }
+
+    /// Takes finished thumbnails from the worker threads. Returns true if a redraw is needed.
+    fn take_thumbnails(&mut self) -> bool {
+        let Some(d) = self.decoder.as_ref() else { return false };
+        let finished = d.take();
+        if finished.is_empty() {
+            return false;
+        }
+        let t = now();
+        for v in finished {
+            match v.thumb {
+                Ok(n) => {
+                    // the size belongs to steps with the source it was decoded from (a result from disk does not overwrite a size from the transcript)
+                    self.image_sizes.insert(v.source, (n.source_w, n.source_h));
+                    self.thumb_errors.remove(&v.key);
+                    self.thumb_cache.insert(v.key, Arc::new(n));
+                }
+                Err(e) => {
+                    self.thumb_errors.insert(v.key, (e, t));
+                }
+            }
+            self.changed_images.insert(v.id);
+        }
+        true
+    }
+
+    /// Thumbnail request if it is not in memory yet; an error is retried after a minute (the file may have appeared).
+    fn thumb_request(&self, o: &ImageRef) -> Option<Request> {
+        let frame = self.thumb_frame();
+        let key = thumb_key(o, frame);
+        let error_fresh = self.thumb_errors.get(&key).is_some_and(|&(_, when)| now() - when < THUMB_RETRY_S);
+        (!self.thumb_cache.contains(&key) && !error_fresh).then(|| Request {
+            key,
+            id: image_id(o),
+            source: source_key(o),
+            image: o.clone(),
+            max_w: frame.0,
+            max_h: frame.1,
+        })
+    }
+
+    fn dp(&self, v: f32) -> i32 {
+        (v * self.scale).round() as i32
+    }
+
+    /// An icon glyph as the installed icon font draws it (Windows 10 may need another code point).
+    fn glyph(&self, c: char) -> String {
+        icons::glyph(c, draw::font_families(false).fluent).to_string()
+    }
+
+    fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+        self.fonts = Fonts::new(scale);
+        self.row_heights.clear();
+        // scrollbar sizes are in physical px: computed again at the next drawing
+        self.left.metrics = None;
+        self.right.metrics = None;
+    }
+
+    /// Once per second: accounts, limits, sessions, notifications, timeline. Returns true if a redraw is needed.
+    fn tick(&mut self) -> bool {
+        let t = now();
+        // settings changed on disk: read again and look for accounts at once
+        let mut reload = false;
+        if let Some(path) = self.config_path.clone() {
+            let m = file_mtime(&path);
+            if m != self.config_mtime {
+                self.config_mtime = m;
+                (self.config, self.config_error) = config::load(&path);
+                self.apply_language();
+                self.scanner.set_title_pattern(self.config.title_pattern.as_deref());
+                self.csv_mtime = None;
+                reload = true;
+            }
+        }
+        if reload || self.accounts.is_empty() || t - self.accounts_refreshed >= 60 {
+            let old_ids: Vec<String> = self.accounts.iter().map(|u| u.id.clone()).collect();
+            self.accounts = find_accounts(self.home.as_deref(), self.env_config_dir.as_deref(), &self.config, &mut self.emails);
+            self.accounts_refreshed = t;
+            if old_ids != self.accounts.iter().map(|u| u.id.clone()).collect::<Vec<_>>() {
+                self.csv_mtime = None;
+            }
+        }
+        // limits CSV from the settings (read on change only)
+        match &self.config.limits_csv {
+            Some(csv) => {
+                let m = file_mtime(&csv.path);
+                if m != self.csv_mtime {
+                    self.csv_mtime = m;
+                    self.csv_limits = limits::read_csv(&csv.path).map(|t| limits::limits_from_csv(&t, csv)).unwrap_or_default();
+                }
+            }
+            None => self.csv_limits.clear(),
+        }
+        // status line files (a directory listing per tick, a file is read only when it changed)
+        limits::refresh_status_files(self.data_dir.as_deref(), &mut self.status_files);
+        limits::assign_limits(&mut self.accounts, &self.csv_limits, &self.status_files);
+        // hook events (a size check per account and tick, only new lines are read)
+        let ids: Vec<String> = self.accounts.iter().map(|u| u.id.clone()).collect();
+        self.events.refresh(self.data_dir.as_deref(), &ids);
+        self.update_cost_worker();
+        let (sessions, last) = self.scanner.sessions(&self.accounts, t);
+        self.sessions = sessions;
+        self.last_activity = last;
+        self.search_sessions_changed();
+        self.notifications(t);
+        if let Some(f) = self.target_session.clone() {
+            // test window: session by part of the title (a running one wins)
+            let matches = |r: &&Session| r.title.contains(&f);
+            if let Some(c) =
+                self.sessions.iter().filter(matches).find(|r| r.is_running(t)).or_else(|| self.sessions.iter().find(matches)).map(|r| r.path.clone())
+            {
+                self.target_session = None;
+                self.select(c);
+            }
+        }
+        if self.selected.is_none() {
+            self.selected = self.default_session(t);
+        }
+        if let Some(v) = self.selected.clone() {
+            if self.timeline.as_ref().map(|p| p.path != v).unwrap_or(true) {
+                self.timeline = Some(Timeline::new(&v));
+                self.row_heights.clear();
+            }
+            let agents = self.sessions.iter().find(|r| r.path == v).map(|r| r.agents.clone()).unwrap_or_else(|| agent_transcripts(&v));
+            if let Some(p) = self.timeline.as_mut() {
+                p.refresh(&agents);
+                // the step got a result from the transcript: another thumbnail source, recompute the row height
+                for o in std::mem::take(&mut p.images_changed) {
+                    self.changed_images.insert(image_id(&o));
+                }
+            }
+        }
+        let new_sig = self.compute_signature(t);
+        if new_sig != self.signature {
+            self.signature = new_sig;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn default_session(&self, t: i64) -> Option<PathBuf> {
+        default_session(&self.sessions, &self.accounts, t)
+    }
+
+    fn select(&mut self, path: PathBuf) {
+        if self.selected.as_ref() != Some(&path) {
+            self.selected = Some(path);
+            self.timeline = None;
+            self.row_heights.clear();
+            self.right.offset = 0;
+            self.right.metrics = None;
+            self.right.wheel.reset();
+            self.follow_end = true;
+            self.anchor = None;
+        }
+    }
+
+    /// A new session on an account other than the main one: select it and show a balloon. When such a session ends: a "finished" balloon.
+    /// A session that begins to wait (hooks): a "waiting" balloon, and the tray tip counts the waiting sessions.
+    fn notifications(&mut self, t: i64) {
+        let u = self.watcher.step_with(&self.sessions, &self.accounts, t, self.config.notifications);
+        if let Some(v) = u.select {
+            self.select(v);
+        }
+        for s in u.messages {
+            self.pending_balloon_session = None;
+            self.balloon(&s);
+        }
+        let mut waiting = Vec::new();
+        for s in &self.sessions {
+            let (Some((wait, since_ms)), Some(u)) = (self.session_wait(s, t), self.accounts.get(s.account)) else { continue };
+            waiting.push(WaitNotice {
+                account_id: u.id.clone(),
+                session_id: s.path.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
+                since_ms,
+                wait,
+                watch: u.watch,
+                account: u.name.clone(),
+                title: s.title.clone(),
+                path: s.path.clone(),
+            });
+        }
+        for (text, path) in waiting_balloons(&waiting, self.started_ms, self.config.notifications.waiting, &mut self.announced) {
+            self.balloon(&text);
+            self.pending_balloon_session = Some(path);
+        }
+        if waiting.len() != self.tip_waiting {
+            self.tip_waiting = waiting.len();
+            if self.tray {
+                let mut d = self.nid();
+                d.uFlags = NIF_TIP;
+                d.szTip = to_wide_array(&tip_text(self.tip_waiting));
+                unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
+            }
+        }
+    }
+
+    /// A click on a balloon: the session of a waiting balloon is selected.
+    fn balloon_clicked(&mut self) {
+        if let Some(p) = self.pending_balloon_session.take() {
+            self.select(p);
+        }
+    }
+
+    fn balloon(&self, text: &str) {
+        if !self.tray {
+            return;
+        }
+        let mut d = self.nid();
+        d.uFlags = NIF_INFO;
+        d.szInfo = to_wide_array(text);
+        d.szInfoTitle = to_wide_array(APP_NAME);
+        d.dwInfoFlags = NIIF_INFO;
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
+    }
+
+    fn nid(&self) -> NOTIFYICONDATAW {
+        let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = self.hwnd;
+        d.uID = 1;
+        d
+    }
+
+    fn add_tray(&mut self) {
+        let mut d = self.nid();
+        d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        d.uCallbackMessage = WM_TRAY;
+        d.hIcon = self.icon;
+        d.szTip = to_wide_array(&tip_text(self.tip_waiting));
+        self.tray = unsafe { Shell_NotifyIconW(NIM_ADD, &mut d) } != 0;
+    }
+
+    fn remove_tray(&mut self) {
+        if self.tray {
+            let mut d = self.nid();
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &mut d) };
+            self.tray = false;
+        }
+    }
+
+    fn compute_signature(&self, t: i64) -> u64 {
+        let mut h = DefaultHasher::new();
+        (t / 60).hash(&mut h);
+        self.config_error.hash(&mut h);
+        (i18n::lang() == Lang::Sk).hash(&mut h);
+        for u in &self.accounts {
+            u.id.hash(&mut h);
+            u.name.hash(&mut h);
+            u.order.hash(&mut h);
+            u.is_api().hash(&mut h);
+            u.monthly_budget_usd.map(|b| (b * 100.0) as i64).hash(&mut h);
+            let l = &u.limits;
+            for w in [&l.five_hour, &l.seven_day] {
+                w.as_ref().map(|w| ((w.percent * 10.0) as i64, w.resets_at, w.measured_at, w.is_expired(t))).hash(&mut h);
+            }
+            l.status_seen_at.is_some().hash(&mut h);
+        }
+        for sess in &self.sessions {
+            sess.path.hash(&mut h);
+            sess.title.hash(&mut h);
+            sess.is_running(t).hash(&mut h);
+            sess.end.hash(&mut h);
+            sess.agents.len().hash(&mut h);
+            self.session_wait(sess, t).hash(&mut h);
+        }
+        self.last_activity.hash(&mut h);
+        self.selected.hash(&mut h);
+        self.timeline.as_ref().map(|p| (p.version, p.rows.len())).hash(&mut h);
+        self.costs_version.hash(&mut h);
+        h.finish()
+    }
+
+    // --- Drawing ---
+
+    fn left_width(&self) -> i32 {
+        self.dp(400.0).min(self.width / 2)
+    }
+
+    fn draw(&mut self, p: &Canvas) {
+        let t = now();
+        let th = self.theme;
+        p.fill(rect(0, 0, self.width, self.height), th.background);
+        self.draw_timeline(p, t);
+        // the list height is known only after drawing it: when the offset had to change (the list got shorter, or a
+        // snapshot position), the list is drawn once more at the new place
+        if self.draw_left(p, t) {
+            self.draw_left(p, t);
+        }
+    }
+
+    /// Thin scrollbar at the right edge `edge` of a panel: the track only under the mouse, the thumb always.
+    fn draw_scrollbar(&self, p: &Canvas, s: &ScrollState, edge: i32) {
+        let Some(m) = s.metrics else { return };
+        let Some((y, h)) = scrollbar::thumb(&m, s.offset) else { return };
+        let th = self.theme;
+        let w = scrollbar::bar_width(s.state, |v| self.dp(v));
+        let x = edge - self.dp(2.0) - w;
+        let radius = w as f32 / 2.0;
+        let color = match s.state {
+            BarState::Rest => th.scroll_thumb,
+            BarState::Hover => th.scroll_thumb_hover,
+            BarState::Drag => th.scroll_thumb_drag,
+        };
+        if s.state != BarState::Rest {
+            p.round_rect(rect(x, m.track_y, w, m.track_h), radius, th.scroll_track);
+        }
+        p.round_rect(rect(x, y, w, h), radius, color);
+    }
+
+    /// Right edge of a panel (the scrollbar is drawn against it and grabbed up to it).
+    fn panel_edge(&self, panel: Panel) -> i32 {
+        match panel {
+            Panel::Left => self.left_width() - 1,
+            Panel::Right => self.width,
+        }
+    }
+
+    fn scroll_state(&mut self, panel: Panel) -> &mut ScrollState {
+        match panel {
+            Panel::Left => &mut self.left,
+            Panel::Right => &mut self.right,
+        }
+    }
+
+    fn panel_at(&self, x: i32) -> Panel {
+        if x < self.left_width() {
+            Panel::Left
+        } else {
+            Panel::Right
+        }
+    }
+
+    /// Draws the account list; true when the scroll offset changed after drawing (the caller draws once more).
+    fn draw_left(&mut self, p: &Canvas, t: i64) -> bool {
+        let th = self.theme;
+        let lw = self.left_width();
+        let h = self.height;
+        p.fill(rect(0, 0, lw, h), th.panel);
+        p.fill(rect(lw - 1, 0, 1, h), th.line);
+        let pad = self.dp(16.0);
+        // the search field (Ctrl+F) sits in the header under the title; closed, nothing changes
+        let head_h = self.dp(60.0) + if self.search.open { self.dp(44.0) } else { 0 };
+        let searching = self.search.active();
+        let width = lw - 2 * pad;
+        let today = local_time(t);
+        let yesterday = local_time(t - 86400);
+        self.hits_left.clear();
+
+        // active accounts (a session within 7 days) on top, idle ones collapsed at the bottom
+        // order: by the order setting, then by last activity
+        // API accounts are never collapsed: their budget must be visible even without a run in 7 days
+        let mut active: Vec<usize> = (0..self.accounts.len())
+            .filter(|&i| self.accounts[i].is_api() || self.last_activity.get(i).copied().flatten().is_some_and(|p| t - p <= ACTIVE_DAYS * 86400))
+            .collect();
+        display_order(&self.accounts, &self.last_activity, &mut active);
+        let inactive: Vec<usize> = (0..self.accounts.len()).filter(|i| !active.contains(i)).collect();
+        let mut y = head_h + self.dp(4.0) - self.left.offset;
+        if let Some(e) = &self.config_error {
+            // settings could not be read: defaults apply, the error stays visible on top of the list
+            let s = i18n::trf(Key::ConfigError, &[e]);
+            p.text(&self.fonts.small, th.error, &s, rect(pad, y + self.dp(6.0), width, self.dp(18.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += self.dp(26.0);
+        }
+        for &ui in &active {
+            let u = self.accounts[ui].clone();
+            // account header
+            let ry = y + self.dp(10.0);
+            p.text(
+                &self.fonts.icons_small,
+                th.muted,
+                &self.glyph(icons::ACCOUNT),
+                rect(pad, ry + self.dp(2.0), self.dp(18.0), self.dp(20.0)),
+                DT_LEFT | DT_SINGLELINE,
+            );
+            y = if u.is_api() { self.draw_api_header(p, &u, ry) } else { self.draw_limits_header(p, &u, ry, t, today, yesterday) };
+            if !u.is_api() && self.config.show_costs {
+                // subscription: what this month would cost through the API, under the limits
+                let lang = i18n::lang();
+                let s = match self.account_costs(&u) {
+                    Some(c) => {
+                        let text = i18n::tf(lang, Key::ApiEquivalent, &[&i18n::tf(lang, Key::Usd, &[&costs::month_amount_in(lang, &c.month)])]);
+                        costs::with_unpriced_in(lang, text, &c.month)
+                    }
+                    None => i18n::trf(Key::ApiEquivalent, &[i18n::tr(Key::CostsCounting)]),
+                };
+                p.text(&self.fonts.small, th.muted, &s, rect(pad, y - self.dp(4.0), width, self.dp(18.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                y += self.dp(18.0);
+            }
+            // sessions of the account
+            let sessions: Vec<Session> = self
+                .sessions
+                .iter()
+                .filter(|r| r.account == ui)
+                .filter(|r| {
+                    let selected = self.selected.as_ref() == Some(&r.path);
+                    search::session_visible(&r.title, &r.path, &self.search.query, &self.search.hits, selected)
+                })
+                .cloned()
+                .collect();
+            if sessions.is_empty() && !searching {
+                p.text(
+                    &self.fonts.small,
+                    th.faint,
+                    &i18n::trf(Key::NoSessionsDays, &[&SESSION_DAYS.to_string()]),
+                    rect(pad + self.dp(22.0), y, width, self.dp(20.0)),
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                y += self.dp(26.0);
+            }
+            let count = sessions.len();
+            let is_expanded = self.expanded.contains(&u.id);
+            for (ri, sess) in sessions.into_iter().enumerate() {
+                if ri >= COLLAPSED_SESSIONS && !is_expanded && !searching && self.selected.as_ref() != Some(&sess.path) {
+                    continue;
+                }
+                let rh = self.dp(50.0);
+                let o = rect(self.dp(8.0), y, lw - self.dp(16.0), rh - self.dp(2.0));
+                let selected = self.selected.as_ref() == Some(&sess.path);
+                if selected {
+                    p.round_rect(o, self.dp(6.0) as f32, th.hover);
+                    p.round_rect(rect(o.x, o.y + self.dp(12.0), self.dp(3.0), rh - self.dp(26.0)), self.dp(1.5) as f32, th.accent);
+                }
+                let running = sess.is_running(t);
+                let wait = self.session_wait(&sess, t);
+                let state = row_state(running, wait.map(|w| w.0));
+                let (dot, info_color) = match state {
+                    RowState::Approval => (th.warn, th.warn),
+                    RowState::Reply => (th.accent, th.accent),
+                    RowState::Running => (th.ok, th.ok),
+                    RowState::Done => (th.faint, th.muted),
+                };
+                p.circle(pad + self.dp(8.0), y + self.dp(16.0), self.dp(4.0) as f32, dot);
+                let x = pad + self.dp(22.0);
+                p.text(
+                    if state != RowState::Done { &self.fonts.bold } else { &self.fonts.text },
+                    th.text,
+                    &sess.title,
+                    rect(x, y + self.dp(6.0), width - self.dp(22.0), self.dp(20.0)),
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                let mut info = if let Some(text) = wait_text(wait, t) {
+                    text
+                } else if running {
+                    i18n::trf(Key::RunningSince, &[&when(local_time(sess.start), today, yesterday), &duration(sess.duration(t))])
+                } else {
+                    let k = local_time(sess.end);
+                    i18n::trf(Key::TimeRange, &[&when(local_time(sess.start), today, yesterday), &format!("{}:{:02}", k.h, k.m), &duration(sess.duration(t))])
+                };
+                if !sess.agents.is_empty() {
+                    info += &format!(" · {}", agent_count(sess.agents.len()));
+                }
+                // tokens and price on the right of the info line; the info gives way (ellipsis) when both do not fit
+                let mut info_w = width - self.dp(22.0);
+                if let Some(c) = self.session_costs(&sess).filter(|c| c.requests > 0) {
+                    let s = costs::session_caption(c);
+                    let cw = p.text_width(&self.fonts.small, &s).min(info_w / 2);
+                    p.text(
+                        &self.fonts.small,
+                        th.muted,
+                        &s,
+                        rect(x + info_w - cw, y + self.dp(27.0), cw, self.dp(18.0)),
+                        DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    info_w -= cw + self.dp(10.0);
+                }
+                p.text(&self.fonts.small, info_color, &info, rect(x, y + self.dp(27.0), info_w, self.dp(18.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                self.hits_left.push((o, Hit::Session(sess.path.clone())));
+                y += rh;
+            }
+            if count > COLLAPSED_SESSIONS && !searching {
+                let s = if is_expanded {
+                    i18n::tr(Key::HideOlder).to_string()
+                } else {
+                    i18n::trf(Key::MoreSessions, &[&SESSION_DAYS.to_string(), &(count - COLLAPSED_SESSIONS).to_string()])
+                };
+                let o = rect(self.dp(8.0), y, lw - self.dp(16.0), self.dp(26.0));
+                let glyph = if is_expanded { icons::COLLAPSE } else { icons::EXPAND };
+                p.text(
+                    &self.fonts.icons_small,
+                    th.accent,
+                    &self.glyph(glyph),
+                    rect(pad + self.dp(3.0), y + self.dp(5.0), self.dp(18.0), self.dp(18.0)),
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                p.text(&self.fonts.small_bold, th.accent, &s, rect(pad + self.dp(22.0), y + self.dp(4.0), width, self.dp(18.0)), DT_LEFT | DT_SINGLELINE);
+                self.hits_left.push((o, Hit::Expand(u.id.clone())));
+                y += self.dp(28.0);
+            }
+            y += self.dp(14.0);
+        }
+        if !inactive.is_empty() {
+            p.fill(rect(pad, y, width, 1), th.line);
+            y += self.dp(10.0);
+            p.text(
+                &self.fonts.small_bold,
+                th.muted,
+                &i18n::trf(Key::NoSessionForDays, &[&ACTIVE_DAYS.to_string()]),
+                rect(pad, y, width, self.dp(18.0)),
+                DT_LEFT | DT_SINGLELINE,
+            );
+            y += self.dp(22.0);
+            for ui in inactive {
+                let u = &self.accounts[ui];
+                let last_seen = self
+                    .last_activity
+                    .get(ui)
+                    .copied()
+                    .flatten()
+                    .map(|p| i18n::trf(Key::LastSeen, &[&day_and_time(local_time(p))]))
+                    .unwrap_or_else(|| i18n::tr(Key::NoSession).into());
+                let s = format!("{} ({})", u.name, u.dir_name());
+                p.text(&self.fonts.small, th.faint, &s, rect(pad, y, width / 2 + self.dp(40.0), self.dp(18.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                p.text(&self.fonts.small, th.faint, &last_seen, rect(pad, y, width, self.dp(18.0)), DT_RIGHT | DT_SINGLELINE);
+                y += self.dp(22.0);
+            }
+        }
+        // scrolling of the list: the content below the header with a small gap at the end
+        let m = Metrics {
+            content: y + self.left.offset - head_h + self.dp(12.0),
+            viewport: h - head_h,
+            track_y: head_h + self.dp(4.0),
+            track_h: h - head_h - self.dp(8.0),
+            min_thumb: self.dp(MIN_THUMB),
+        };
+        let max = m.max();
+        self.left.metrics = Some(m);
+        let before = self.left.offset;
+        if let Some(pct) = self.snapshot_scroll {
+            self.left.offset = max * pct / 100;
+        }
+        self.left.offset = scrollbar::clamp(self.left.offset, max);
+        let moved = self.left.offset != before;
+        self.draw_scrollbar(p, &self.left, lw - 1);
+        // header on top (covers the scrolled list)
+        p.fill(rect(0, 0, lw - 1, head_h), th.panel);
+        p.text(&self.fonts.icons, th.accent, &self.glyph(icons::EYE), rect(pad, self.dp(18.0), self.dp(24.0), self.dp(24.0)), DT_LEFT | DT_SINGLELINE);
+        p.text(&self.fonts.title, th.text, APP_NAME, rect(pad + self.dp(30.0), self.dp(14.0), width, self.dp(30.0)), DT_LEFT | DT_SINGLELINE);
+        if self.search.open {
+            self.draw_search_field(p, rect(pad, self.dp(58.0), width, self.dp(34.0)));
+        }
+        if max > 0 {
+            p.fill(rect(0, head_h - 1, lw - 1, 1), th.line);
+        }
+        moved
+    }
+
+    /// Right side of the search field: "3 of 12" steps in this session, otherwise the number of matching sessions,
+    /// "Searching…" or "No match" (true = nothing found).
+    fn search_status(&self) -> (String, bool) {
+        let s = &self.search;
+        if s.query.is_empty() {
+            return (String::new(), false);
+        }
+        if !s.rows.is_empty() {
+            let at = s.current.map(|c| c + 1).unwrap_or(0);
+            return (i18n::trf(Key::SearchCount, &[&at.to_string(), &s.rows.len().to_string()]), false);
+        }
+        let sessions = self.sessions.iter().filter(|r| search::session_visible(&r.title, &r.path, &s.query, &s.hits, false)).count();
+        if sessions > 0 {
+            (i18n::trf(Key::SearchSessions, &[&sessions.to_string()]), false)
+        } else if !s.done {
+            (i18n::tr(Key::SearchSearching).into(), false)
+        } else {
+            (i18n::tr(Key::SearchNone).into(), true)
+        }
+    }
+
+    /// The search field: magnifier, text or placeholder, caret (no blinking) and the status on the right.
+    fn draw_search_field(&self, p: &Canvas, o: Rect) {
+        let th = self.theme;
+        let radius = self.dp(6.0) as f32;
+        p.round_rect(o, radius, th.background);
+        p.round_rect_outline(o, radius, self.scale.max(1.0), th.accent);
+        let ix = o.x + self.dp(10.0);
+        p.text(&self.fonts.icons_small, th.muted, &self.glyph(icons::SEARCH), rect(ix, o.y, self.dp(18.0), o.h), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        let tx = ix + self.dp(24.0);
+        let right = o.x + o.w - self.dp(10.0);
+        let (status, none) = self.search_status();
+        let sw = if status.is_empty() { 0 } else { p.text_width(&self.fonts.small, &status).min(o.w / 2) };
+        if sw > 0 {
+            let c = if none { th.error } else { th.muted };
+            p.text(&self.fonts.small, c, &status, rect(right - sw, o.y, sw, o.h), DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        let tw = (right - sw - self.dp(8.0) - tx).max(0);
+        let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        let e = &self.search.edit;
+        if e.text.is_empty() {
+            p.text(&self.fonts.text, th.faint, i18n::tr(Key::SearchPlaceholder), rect(tx, o.y, tw, o.h), DT_LEFT | flags | DT_END_ELLIPSIS);
+        }
+        // a text longer than the field shows its end (where one types)
+        let full = p.text_width(&self.fonts.text, &e.text);
+        let before = p.text_width(&self.fonts.text, &e.text.chars().take(e.caret).collect::<String>());
+        let cx = if full > tw {
+            p.text(&self.fonts.text, th.text, &e.text, rect(tx, o.y, tw, o.h), DT_RIGHT | flags);
+            tx + tw - (full - before)
+        } else {
+            p.text(&self.fonts.text, th.text, &e.text, rect(tx, o.y, tw, o.h), DT_LEFT | flags);
+            tx + before
+        };
+        if cx >= tx {
+            p.fill(rect(cx, o.y + self.dp(8.0), self.dp(1.0).max(1), o.h - self.dp(16.0)), th.text);
+        }
+    }
+
+    fn row_height(&self, p: &Canvas, i: usize, text_w: i32) -> i32 {
+        let tl = self.timeline.as_ref().unwrap();
+        let row = &tl.rows[i];
+        let agent_header = row.agent.is_some() && (i == 0 || tl.rows[i - 1].agent != row.agent);
+        let indent = if row.agent.is_some() { self.dp(28.0) } else { 0 };
+        let font = self.step_font(row.step.kind);
+        let mut rc = RECT { left: 0, top: 0, right: (text_w - indent).max(40), bottom: 0 };
+        let t: Vec<u16> = row.step.text.encode_utf16().collect();
+        let text_h = unsafe {
+            SelectObject(p.dc, font.0);
+            DrawTextW(p.dc, t.as_ptr(), t.len() as i32, &mut rc, DT_WORDBREAK | DT_EDITCONTROL | DT_EXPANDTABS | DT_NOPREFIX | DT_CALCRECT);
+            rc.bottom - rc.top
+        };
+        let thumb_extra = row.step.image.as_ref().map(|o| self.thumb_height(o) + self.dp(8.0)).unwrap_or(0);
+        text_h.max(self.dp(20.0)) + self.dp(10.0) + if agent_header { self.dp(26.0) } else { 0 } + thumb_extra
+    }
+
+    fn step_font(&self, t: StepKind) -> &Font {
+        match t {
+            StepKind::Prompt => &self.fonts.bold,
+            _ => &self.fonts.text,
+        }
+    }
+
+    /// Padding and content width of the left panel.
+    fn left_metrics(&self) -> (i32, i32) {
+        let pad = self.dp(16.0);
+        (pad, self.left_width() - 2 * pad)
+    }
+
+    /// Header of an API account from its name row down: the monthly budget bar (spending fills it later) and the credit badge.
+    /// Returns the y where the sessions start.
+    fn draw_api_header(&self, p: &Canvas, u: &Account, ry: i32) -> i32 {
+        let th = self.theme;
+        let (pad, width) = self.left_metrics();
+        p.text(
+            &self.fonts.bold,
+            th.text,
+            &u.name,
+            rect(pad + self.dp(22.0), ry, width - self.dp(30.0), self.dp(22.0)),
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let by = ry + self.dp(26.0);
+        let bh = self.dp(4.0);
+        p.round_rect(rect(pad, by, width, bh), bh as f32 / 2.0, th.line);
+        // this month's spending against the budget, colours as a limit
+        let month_sum = if self.config.show_costs { self.account_costs(u).map(|c| c.month.clone()) } else { None };
+        let month = month_sum.as_ref().map(|s| s.usd);
+        if let (Some(usd), Some(b)) = (month, u.monthly_budget_usd) {
+            let share = usd / b * 100.0;
+            let w = ((share.clamp(0.0, 100.0) / 100.0) * width as f64).round() as i32;
+            if w > 0 {
+                p.round_rect(rect(pad, by, w.max(bh), bh), bh as f32 / 2.0, limit_color(&th, share));
+            }
+        }
+        // badge "paid from credit" on the right under the bar
+        let badge = i18n::tr(Key::ApiBilling);
+        let sw = p.text_width(&self.fonts.small, badge) + self.dp(12.0);
+        let o = rect(pad + width - sw, by + self.dp(8.0), sw, self.dp(18.0));
+        p.round_rect(o, self.dp(9.0) as f32, th.hover);
+        p.text(&self.fonts.small, th.muted, badge, rect(o.x + self.dp(6.0), o.y, sw - self.dp(12.0), o.h), DT_LEFT | DT_SINGLELINE);
+        let lang = i18n::lang();
+        let caption = match (self.config.show_costs, month_sum.as_ref(), u.monthly_budget_usd) {
+            (true, None, _) => i18n::tr(Key::CostsCounting).to_string(),
+            (true, Some(s), Some(b)) => {
+                costs::with_unpriced_in(lang, i18n::tf(lang, Key::BudgetMonth, &[&costs::month_amount_in(lang, s), &i18n::amount(lang, b)]), s)
+            }
+            (true, Some(s), None) => costs::with_unpriced_in(lang, i18n::tf(lang, Key::MonthTotal, &[&costs::month_amount_in(lang, s)]), s),
+            (false, _, Some(b)) => i18n::trf(Key::BudgetPerMonth, &[&i18n::amount(i18n::lang(), b)]),
+            (false, _, None) => i18n::tr(Key::NoBudget).to_string(),
+        };
+        p.text(
+            &self.fonts.small,
+            th.muted,
+            &caption,
+            rect(pad, by + self.dp(8.0), width - sw - self.dp(8.0), self.dp(18.0)),
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        by + self.dp(32.0)
+    }
+
+    /// Header of a subscription account from its name row down: the 7-day share on the right, bars for 7 days and 5 hours,
+    /// then resets and the age of the value. Without any value a hint how to turn limits on (a click opens docs/limits.md).
+    /// Returns the y where the sessions start.
+    fn draw_limits_header(&mut self, p: &Canvas, u: &Account, ry: i32, t: i64, today: LocalTime, yesterday: LocalTime) -> i32 {
+        let th = self.theme;
+        let (pad, width) = self.left_metrics();
+        let l = &u.limits;
+        let live = |w: &Option<LimitWindow>| w.as_ref().filter(|w| !w.is_expired(t)).map(|w| w.percent);
+        let (seven, five) = (live(&l.seven_day), live(&l.five_hour));
+        let headline = seven.map(|x| (i18n::tr(Key::Limit7d), x)).or(five.map(|x| (i18n::tr(Key::Limit5h), x)));
+        let right = headline.map(|(n, x)| format!("{n} {}", i18n::percent(i18n::lang(), x))).unwrap_or_default();
+        let right_w = p.text_width(&self.fonts.bold, &right);
+        let right_color = headline.map(|(_, x)| limit_color(&th, x)).unwrap_or(th.muted);
+        p.text(
+            &self.fonts.bold,
+            th.text,
+            &u.name,
+            rect(pad + self.dp(22.0), ry, width - self.dp(30.0) - right_w, self.dp(22.0)),
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        p.text(&self.fonts.bold, right_color, &right, rect(pad + width - right_w, ry, right_w, self.dp(22.0)), DT_LEFT | DT_SINGLELINE);
+        let bar = |y: i32, h: i32, share: Option<f64>| {
+            p.round_rect(rect(pad, y, width, h), h as f32 / 2.0, th.line);
+            if let Some(x) = share {
+                let w = ((x.clamp(0.0, 100.0) / 100.0) * width as f64).round() as i32;
+                if w > 0 {
+                    p.round_rect(rect(pad, y, w.max(h), h), h as f32 / 2.0, limit_color(&th, x));
+                }
+            }
+        };
+        let by = ry + self.dp(26.0);
+        let line_h = self.dp(18.0);
+        let flags = DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS;
+        if l.is_empty() {
+            bar(by, self.dp(4.0), None);
+            let cy = by + self.dp(8.0);
+            let hint = i18n::tr(if l.status_seen_at.is_some() { Key::LimitsWaiting } else { Key::LimitsOff });
+            p.text(&self.fonts.small, th.faint, hint, rect(pad, cy, width, line_h), flags);
+            if l.status_seen_at.is_none() {
+                let tw = p.text_width(&self.fonts.small, hint).min(width);
+                self.hits_left.push((rect(pad, cy, tw, line_h), Hit::Link(LIMITS_DOCS_URL.into())));
+            }
+            return by + self.dp(32.0);
+        }
+        let (h7, h5, gap) = (self.dp(4.0), self.dp(3.0), self.dp(3.0));
+        bar(by, h7, seven);
+        let mut bars_end = by + h7;
+        // no five-hour value at all (a CSV with weekly rows only): no empty second track
+        if l.five_hour.is_some() {
+            bar(bars_end + gap, h5, five);
+            bars_end += gap + h5;
+        }
+        let (line, age, stale) = limit_caption(l, t, today, yesterday);
+        let color = if stale { th.faint } else { th.muted };
+        let mut cy = bars_end + self.dp(5.0);
+        let joined = [line.as_str(), age.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+        if line.is_empty() || age.is_empty() || p.text_width(&self.fonts.small, &joined) <= width {
+            p.text(&self.fonts.small, color, &joined, rect(pad, cy, width, line_h), flags);
+        } else {
+            // too long for one line: the age goes on its own line
+            p.text(&self.fonts.small, color, &line, rect(pad, cy, width, line_h), flags);
+            cy += self.dp(17.0);
+            p.text(&self.fonts.small, color, &age, rect(pad, cy, width, line_h), flags);
+        }
+        cy + self.dp(24.0)
+    }
+
+    fn draw_timeline(&mut self, p: &Canvas, t: i64) {
+        let th = self.theme;
+        let lw = self.left_width();
+        let x0 = lw + self.dp(28.0);
+        let w = self.width - x0 - self.dp(28.0);
+        let head_h = self.right_head_h();
+        let time_w = self.dp(70.0);
+        let icon_w = self.dp(28.0);
+        let tx = x0 + time_w + icon_w;
+        let text_w = w - time_w - icon_w - self.dp(12.0);
+        let today = local_time(t);
+        let yesterday = local_time(t - 86400);
+
+        if self.accounts.is_empty() && self.selected.is_none() {
+            // empty state: no account folder, explain where TrayHawk looks
+            let bw = w.min(self.dp(520.0));
+            let bx = x0 + (w - bw) / 2;
+            let y = self.height / 2 - self.dp(110.0);
+            p.text(&self.fonts.icons, th.faint, &self.glyph(icons::ACCOUNT), rect(bx, y, bw, self.dp(24.0)), DT_CENTER | DT_SINGLELINE);
+            p.text(
+                &self.fonts.title,
+                th.text,
+                i18n::tr(Key::EmptyTitle),
+                rect(bx, y + self.dp(32.0), bw, self.dp(30.0)),
+                DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            p.text(&self.fonts.text, th.muted, i18n::tr(Key::EmptyHint), rect(bx, y + self.dp(70.0), bw, self.dp(170.0)), DT_CENTER | DT_WORDBREAK);
+            return;
+        }
+        let Some(path) = self.selected.clone() else {
+            p.text(
+                &self.fonts.text,
+                th.muted,
+                i18n::tr(Key::PickSession),
+                rect(x0, self.height / 2 - self.dp(10.0), w, self.dp(24.0)),
+                DT_CENTER | DT_SINGLELINE,
+            );
+            return;
+        };
+        // row heights: recomputed on a change of width, scale or reordering, otherwise only the new rows
+        let key = (text_w, (self.scale * 100.0) as u32);
+        let reordered = self.timeline.as_ref().map(|p| p.reordered).unwrap_or(false);
+        if self.row_heights_key != key || reordered {
+            self.row_heights.clear();
+            self.row_heights_key = key;
+            if let Some(tl) = self.timeline.as_mut() {
+                tl.reordered = false;
+            }
+        }
+        let n = self.timeline.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+        if self.row_heights.len() > n {
+            self.row_heights.clear();
+        }
+        for i in self.row_heights.len()..n {
+            let v = self.row_height(p, i, text_w);
+            self.row_heights.push(v);
+        }
+        // thumbnails read later change a row height; a row entirely above the visible part also shifts the scroll offset so the content does not jump
+        if !self.changed_images.is_empty() {
+            let changed = std::mem::take(&mut self.changed_images);
+            let mut above = 0;
+            for i in 0..n {
+                let old_h = self.row_heights[i];
+                let has_image = self.timeline.as_ref().is_some_and(|tl| tl.rows[i].step.image.as_ref().is_some_and(|o| changed.contains(&image_id(o))));
+                if has_image {
+                    let new_h = self.row_height(p, i, text_w);
+                    if new_h != old_h {
+                        if !self.follow_end && above + old_h <= self.right.offset {
+                            self.right.offset += new_h - old_h;
+                        }
+                        self.row_heights[i] = new_h;
+                    }
+                }
+                above += self.row_heights[i];
+            }
+        }
+        // scrolled up: the same row stays at the same place even when the heights above it changed
+        if self.follow_end {
+            self.anchor = None;
+        } else if let Some((id, indent)) = self.anchor {
+            if let Some(i) = self.timeline.as_ref().and_then(|tl| tl.rows.iter().position(|r| r.seq() == id)) {
+                self.right.offset = self.row_heights[..i].iter().sum::<i32>() + indent;
+            }
+        }
+        if let Some(t) = self.target_row.clone() {
+            if let Some(i) = self.timeline.as_ref().and_then(|tl| tl.rows.iter().rposition(|r| r.step.text.contains(&t))) {
+                self.target_row = None;
+                self.follow_end = false;
+                self.right.offset = (self.row_heights[..i].iter().sum::<i32>() - self.dp(16.0)).max(0);
+            }
+        }
+        self.update_search_rows();
+        let m = self.right_metrics();
+        let (view_h, max) = (m.viewport, m.max());
+        self.right.metrics = Some(m);
+        // F3 or a new query: the matching step a third of the way down
+        if let Some(i) = self.search_jump.take().filter(|&i| i < n) {
+            self.follow_end = false;
+            self.right.offset = (self.row_heights[..i].iter().sum::<i32>() - view_h / 3).max(0);
+        }
+        let marks: Vec<usize> = if self.search.active() { self.search.rows.clone() } else { Vec::new() };
+        let current_mark = self.search.current.and_then(|c| marks.get(c).copied());
+        if let Some(pct) = self.snapshot_scroll {
+            self.follow_end = false;
+            self.right.offset = max * pct / 100;
+        }
+        // auto-follow: at the end of the timeline (off while the thumb is dragged or the user scrolled up)
+        if self.follow_end {
+            self.right.offset = max;
+        }
+        self.right.offset = self.right.offset.clamp(0, max);
+        self.save_anchor();
+
+        if n == 0 {
+            p.text(&self.fonts.text, th.muted, i18n::tr(Key::NoSteps), rect(x0, head_h + self.dp(24.0), w, self.dp(24.0)), DT_LEFT | DT_SINGLELINE);
+        }
+        let mut y = head_h + self.dp(8.0) - self.right.offset;
+        let frame = self.thumb_frame();
+        // thumbnails: visible ones first, then nearby ones (a screen above and below); the others are not decoded
+        let mut requests: Vec<Request> = Vec::new();
+        let mut nearby: Vec<Request> = Vec::new();
+        self.hits_thumbs.clear();
+        if let Some(tl) = self.timeline.as_ref() {
+            for (i, row) in tl.rows.iter().enumerate() {
+                let vh = self.row_heights[i];
+                if y + vh < head_h || y > self.height {
+                    if y > self.height + view_h {
+                        break;
+                    }
+                    if y + vh >= head_h - view_h {
+                        if let Some(z) = row.step.image.as_ref().and_then(|o| self.thumb_request(o)) {
+                            nearby.push(z);
+                        }
+                    }
+                    y += vh;
+                    continue;
+                }
+                let mut ry = y;
+                if marks.binary_search(&i).is_ok() {
+                    // a step that matches the search; the current one stronger, with an accent bar on the left
+                    let o = rect(x0 - self.dp(12.0), y + self.dp(1.0), w + self.dp(20.0), vh - self.dp(2.0));
+                    let current = current_mark == Some(i);
+                    p.round_rect(o, self.dp(6.0) as f32, draw::mix(th.background, th.accent, if current { 0.35 } else { 0.18 }));
+                    if current {
+                        p.round_rect(rect(o.x, o.y + self.dp(6.0), self.dp(3.0), (o.h - self.dp(12.0)).max(1)), self.dp(1.5) as f32, th.accent);
+                    }
+                }
+                let indent = if row.agent.is_some() { self.dp(28.0) } else { 0 };
+                if let Some(a) = &row.agent {
+                    let agent_header = i == 0 || tl.rows[i - 1].agent != row.agent;
+                    let line_x = tx - icon_w + self.dp(8.0);
+                    if agent_header {
+                        p.text(
+                            &self.fonts.icons_small,
+                            th.accent,
+                            &self.glyph(icons::ACCOUNT),
+                            rect(line_x - self.dp(1.0), ry + self.dp(6.0), self.dp(18.0), self.dp(18.0)),
+                            DT_LEFT | DT_SINGLELINE,
+                        );
+                        p.text(
+                            &self.fonts.small_bold,
+                            th.accent,
+                            &i18n::trf(Key::AgentHeader, &[a]),
+                            rect(line_x + self.dp(20.0), ry + self.dp(5.0), w, self.dp(18.0)),
+                            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                        ry += self.dp(26.0);
+                    }
+                    p.fill(rect(line_x + self.dp(5.0), ry, self.dp(2.0), y + vh - ry), th.line);
+                }
+                let k = &row.step;
+                let (icon_color, text_color) = match k.kind {
+                    StepKind::Prompt => (th.accent, th.text),
+                    StepKind::Text => (th.text, th.text),
+                    StepKind::Thinking => (th.faint, th.faint),
+                    StepKind::Tool => (th.accent, th.muted),
+                    StepKind::Error => (th.error, th.error),
+                };
+                if k.time > 0 {
+                    p.text(
+                        &self.fonts.small,
+                        th.faint,
+                        &hhmmss(local_time(k.time)),
+                        rect(x0, ry + self.dp(4.0), time_w, self.dp(18.0)),
+                        DT_LEFT | DT_SINGLELINE,
+                    );
+                }
+                p.text(
+                    &self.fonts.icons_small,
+                    icon_color,
+                    &self.glyph(k.icon),
+                    rect(tx - icon_w + indent, ry + self.dp(3.0), icon_w, self.dp(20.0)),
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                p.text(
+                    self.step_font(k.kind),
+                    text_color,
+                    &k.text,
+                    rect(tx + indent, ry + self.dp(1.0), (text_w - indent).max(40), vh),
+                    DT_WORDBREAK | DT_EDITCONTROL | DT_EXPANDTABS,
+                );
+                if let Some(o) = &k.image {
+                    // thumbnail under the step text (a read of an image)
+                    let nh = self.thumb_height(o);
+                    let (nx, ny) = (tx + indent, y + vh - self.dp(8.0) - nh);
+                    let max_w = (text_w - indent).max(40);
+                    let key = thumb_key(o, frame);
+                    let radius = self.dp(6.0) as f32;
+                    if let Some(&(err, _)) = self.thumb_errors.get(&key) {
+                        let text = err.text();
+                        p.text(&self.fonts.small, th.faint, text, rect(nx, ny, max_w, nh), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        // retry after a minute (the file may have appeared)
+                        if let Some(z) = self.thumb_request(o) {
+                            requests.push(z);
+                        }
+                    } else if let Some(n) = self.thumb_cache.get(&key) {
+                        let (w, h) = (n.w as i32, n.h as i32);
+                        p.image(nx, ny, w, h, max_w, &n.px, radius, th.panel);
+                        p.round_rect_outline(rect(nx, ny, w.min(max_w), h), radius, 1.0, th.line);
+                        let above = ny.max(head_h);
+                        self.hits_thumbs.push((rect(nx, above, w.min(max_w), ny + h - above), o.clone()));
+                    } else {
+                        // until it is read: a quiet frame of the future size
+                        let w = self.thumb_size(o).0;
+                        p.round_rect(rect(nx, ny, w.min(max_w), nh), radius, th.hover);
+                        if let Some(z) = self.thumb_request(o) {
+                            requests.push(z);
+                        }
+                    }
+                }
+                y += vh;
+            }
+        }
+        requests.append(&mut nearby);
+        if let Some(d) = self.decoder.as_ref() {
+            if !requests.is_empty() || d.busy() {
+                d.want(requests);
+            }
+        }
+        // scrollbar (after the content, under the header)
+        self.draw_scrollbar(p, &self.right, self.width);
+        // header on top
+        p.fill(rect(lw, 0, self.width - lw, head_h), th.background);
+        p.fill(rect(lw + self.dp(16.0), head_h - 1, self.width - lw - self.dp(32.0), 1), th.line);
+        let found = self.sessions.iter().find(|r| r.path == path).cloned();
+        let title = found.as_ref().map(|r| r.title.clone()).unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+        p.text(&self.fonts.title, th.text, &title, rect(x0, self.dp(16.0), w, self.dp(30.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if let Some(sess) = found {
+            let u = &self.accounts[sess.account];
+            let running = sess.is_running(t);
+            let wait = self.session_wait(&sess, t);
+            let (dot, wait_color) = match row_state(running, wait.map(|w| w.0)) {
+                RowState::Approval => (th.warn, th.warn),
+                RowState::Reply => (th.accent, th.accent),
+                RowState::Running => (th.ok, th.muted),
+                RowState::Done => (th.faint, th.muted),
+            };
+            p.circle(x0 + self.dp(5.0), self.dp(60.0), self.dp(4.0) as f32, dot);
+            let k = local_time(sess.end);
+            let state = if running { i18n::tr(Key::Running).to_string() } else { i18n::trf(Key::DoneAt, &[&format!("{}:{:02}", k.h, k.m)]) };
+            let rest = format!("{} · {}", i18n::trf(Key::SinceAt, &[&when(local_time(sess.start), today, yesterday)]), duration(sess.duration(t)));
+            let mut info = format!("{} · {} · {}", u.name, state, rest);
+            let right = x0 + w;
+            let mut info_x = x0 + self.dp(16.0);
+            if let Some(text) = wait_text(wait, t) {
+                // "<account> · " muted, the wait in its colour, then the rest of the line
+                let lead = format!("{} · ", u.name);
+                let lead_w = p.text_width(&self.fonts.small, &lead);
+                p.text(
+                    &self.fonts.small,
+                    th.muted,
+                    &lead,
+                    rect(info_x, self.dp(51.0), (right - info_x).max(0), self.dp(18.0)),
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                let wx = info_x + lead_w;
+                p.text(
+                    &self.fonts.small,
+                    wait_color,
+                    &text,
+                    rect(wx, self.dp(51.0), (right - wx).max(0), self.dp(18.0)),
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                info_x = wx + p.text_width(&self.fonts.small, &text);
+                info = format!(" · {rest}");
+            }
+            if !sess.agents.is_empty() {
+                info += &format!(" · {}", agent_count(sess.agents.len()));
+            }
+            if !self.follow_end {
+                info += &format!(" · {}", i18n::tr(Key::ScrollPaused));
+            }
+            p.text(
+                &self.fonts.small,
+                th.muted,
+                &info,
+                rect(info_x, self.dp(51.0), (right - info_x).max(0), self.dp(18.0)),
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            if self.config.show_costs {
+                // tokens of the session by kind and its price (main transcript and agents)
+                let detail = match self.session_costs(&sess) {
+                    Some(c) => costs::tokens_detail(c),
+                    None if self.cost_report.is_none() => i18n::tr(Key::CostsCounting).into(),
+                    None => costs::tokens_detail(&Summary::default()),
+                };
+                p.text(
+                    &self.fonts.small,
+                    th.muted,
+                    &detail,
+                    rect(x0 + self.dp(16.0), self.dp(71.0), w - self.dp(16.0), self.dp(18.0)),
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+        }
+    }
+
+    /// Anchor from the current layout: the first row that starts entirely in the visible part (a thumbnail in the partly
+    /// visible row above it then does not move the content when it is read); without one, the row that covers the top edge.
+    fn save_anchor(&mut self) {
+        self.anchor = None;
+        if self.follow_end {
+            return;
+        }
+        let Some(tl) = self.timeline.as_ref() else { return };
+        let mut above = 0;
+        let mut covering = None;
+        for (i, &v) in self.row_heights.iter().enumerate().take(tl.rows.len()) {
+            if above >= self.right.offset {
+                self.anchor = Some((tl.rows[i].seq(), self.right.offset - above));
+                return;
+            }
+            if above + v > self.right.offset && covering.is_none() {
+                covering = Some((tl.rows[i].seq(), self.right.offset - above));
+            }
+            above += v;
+        }
+        self.anchor = covering;
+    }
+
+    /// Mouse wheel or touchpad over a panel: deltas below one notch add up, nothing is lost.
+    fn wheel(&mut self, x: i32, delta: i32) {
+        let panel = self.panel_at(x);
+        self.focus_panel = panel;
+        let (lines, line) = (self.wheel_lines, self.dp(WHEEL_LINE));
+        let viewport = self.metrics_of(panel).map(|m| m.viewport).unwrap_or(0);
+        let page = scrollbar::page(viewport, self.dp(KEY_LINE));
+        let up = self.scroll_state(panel).wheel.feed(delta, lines, line, page);
+        self.scroll_panel(panel, -up);
+    }
+
+    /// Scroll geometry of the timeline from the current row heights: the rows with a gap at the end, the view below the header.
+    fn right_metrics(&self) -> Metrics {
+        let head_h = self.right_head_h();
+        let total: i32 = self.row_heights.iter().sum();
+        let view_h = self.height - head_h - self.dp(8.0);
+        Metrics { content: total + self.dp(16.0), viewport: view_h, track_y: head_h + self.dp(4.0), track_h: view_h, min_thumb: self.dp(MIN_THUMB) }
+    }
+
+    /// At the end of the timeline (within 2 px): auto-follow on again.
+    fn check_end(&mut self) {
+        if self.right.offset >= self.right_metrics().max() - self.dp(2.0) {
+            self.follow_end = true;
+        }
+    }
+
+    /// Scrolls a panel by `by` px (positive = down) as the user did it: the timeline stops following the end when moved up,
+    /// starts again at the end, and keeps its anchor.
+    fn scroll_panel(&mut self, panel: Panel, by: i32) {
+        if by == 0 {
+            return;
+        }
+        match panel {
+            Panel::Left => {
+                self.left.scroll_by(by);
+            }
+            Panel::Right => {
+                self.right.metrics = Some(self.right_metrics());
+                self.right.scroll_by(by);
+                self.follow_end = false;
+                self.check_end();
+                self.save_anchor();
+            }
+        }
+    }
+
+    /// Moves a panel to the start or the end (Home, End).
+    fn scroll_to(&mut self, panel: Panel, end: bool) {
+        match panel {
+            Panel::Left => {
+                let v = if end { self.left.max() } else { 0 };
+                self.left.set(v);
+            }
+            Panel::Right => {
+                self.right.metrics = Some(self.right_metrics());
+                self.follow_end = end;
+                let v = if end { self.right.max() } else { 0 };
+                self.right.set(v);
+                self.save_anchor();
+            }
+        }
+    }
+
+    /// Arrow, page, Home and End keys for the focused panel; true when handled.
+    fn key(&mut self, vk: usize) -> bool {
+        let panel = self.focus_panel;
+        let line = self.dp(KEY_LINE);
+        let viewport = match panel {
+            Panel::Left => self.left.metrics.map(|m| m.viewport).unwrap_or(0),
+            Panel::Right => self.right_metrics().viewport,
+        };
+        let page = scrollbar::page(viewport, line);
+        match vk {
+            VK_UP => self.scroll_panel(panel, -line),
+            VK_DOWN => self.scroll_panel(panel, line),
+            VK_PRIOR => self.scroll_panel(panel, -page),
+            VK_NEXT => self.scroll_panel(panel, page),
+            VK_HOME => self.scroll_to(panel, false),
+            VK_END => self.scroll_to(panel, true),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Scroll geometry of a panel by the last drawing (the timeline by its current rows).
+    fn metrics_of(&self, panel: Panel) -> Option<Metrics> {
+        match panel {
+            Panel::Left => self.left.metrics,
+            Panel::Right => self.right.metrics.map(|_| self.right_metrics()),
+        }
+    }
+
+    /// Which scrollbar part is at (x, y), if any.
+    fn scrollbar_hit(&self, x: i32, y: i32) -> Option<(Panel, scrollbar::Hit)> {
+        let panel = self.panel_at(x);
+        let m = self.metrics_of(panel)?;
+        let offset = match panel {
+            Panel::Left => self.left.offset,
+            Panel::Right => self.right.offset,
+        };
+        match scrollbar::hit_test(&m, offset, x, y, self.panel_edge(panel), self.dp(SCROLL_HIT_W)) {
+            scrollbar::Hit::None => None,
+            h => Some((panel, h)),
+        }
+    }
+
+    /// Left button down (also the second click of a double click): a scrollbar takes the mouse first, otherwise the content.
+    fn mouse_down(&mut self, x: i32, y: i32) -> MouseDown {
+        self.focus_panel = self.panel_at(x);
+        match self.scrollbar_hit(x, y) {
+            Some((panel, scrollbar::Hit::Thumb { grab_dy })) => {
+                self.drag = Some((panel, grab_dy));
+                self.repeat = None;
+                self.scroll_state(panel).state = BarState::Drag;
+                if panel == Panel::Right {
+                    self.follow_end = false;
+                    self.save_anchor();
+                }
+                MouseDown::Drag
+            }
+            Some((panel, _)) => {
+                self.repeat = Some(panel);
+                self.scroll_state(panel).state = BarState::Drag;
+                self.repeat_step(y);
+                MouseDown::Repeat
+            }
+            None => {
+                if self.click(x, y) {
+                    MouseDown::Redraw
+                } else {
+                    MouseDown::Nothing
+                }
+            }
+        }
+    }
+
+    /// One page step of a held track click towards the mouse; false when the thumb reached the mouse (the repeat stops).
+    fn repeat_step(&mut self, mouse_y: i32) -> bool {
+        let Some(panel) = self.repeat else { return false };
+        let Some(m) = self.metrics_of(panel) else { return false };
+        let offset = self.scroll_state(panel).offset;
+        let page = scrollbar::page(m.viewport, self.dp(KEY_LINE));
+        match scrollbar::track_step(&m, offset, mouse_y, page) {
+            Some(next) => {
+                self.scroll_panel(panel, next - offset);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Mouse moved; true when a redraw is needed. Dragging moves the thumb with the mouse; otherwise the bars under the
+    /// mouse widen.
+    fn mouse_move(&mut self, x: i32, y: i32) -> bool {
+        if let Some((panel, grab_dy)) = self.drag {
+            let Some(m) = self.metrics_of(panel) else { return false };
+            let offset = scrollbar::offset_from_drag(&m, grab_dy, y);
+            if panel == Panel::Right {
+                // dragging never follows the end; the anchor keeps the rows under the eyes when heights change
+                self.follow_end = false;
+                self.right.metrics = Some(m);
+                let changed = self.right.set(offset);
+                self.save_anchor();
+                return changed;
+            }
+            return self.left.set(offset);
+        }
+        if self.snapshot_bar.is_some() {
+            return false;
+        }
+        let over = self.scrollbar_hit(x, y).map(|(p, _)| p);
+        let mut changed = false;
+        for panel in [Panel::Left, Panel::Right] {
+            let held = self.repeat == Some(panel);
+            let s = self.scroll_state(panel);
+            let want = if held {
+                BarState::Drag
+            } else if over == Some(panel) {
+                BarState::Hover
+            } else {
+                BarState::Rest
+            };
+            if s.state != want {
+                s.state = want;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The mouse left the window: both bars thin again (not while one is dragged); true when a redraw is needed.
+    fn mouse_leave(&mut self) -> bool {
+        self.tracking_mouse = false;
+        if self.drag.is_some() || self.repeat.is_some() || self.snapshot_bar.is_some() {
+            return false;
+        }
+        let mut changed = false;
+        for s in [&mut self.left, &mut self.right] {
+            changed |= s.state != BarState::Rest;
+            s.state = BarState::Rest;
+        }
+        changed
+    }
+
+    /// The mouse capture ended (button released, another window took it, or the mode was cancelled): stop dragging and
+    /// repeating. Released at the end of the timeline, auto-follow comes back on; elsewhere it stays off and the anchor holds.
+    fn end_capture(&mut self, x: i32, y: i32) -> bool {
+        let panel = match (self.drag.take(), self.repeat.take()) {
+            (Some((p, _)), _) => p,
+            (None, Some(p)) => p,
+            (None, None) => return false,
+        };
+        if panel == Panel::Right {
+            if self.right.offset >= self.right_metrics().max() - self.dp(2.0) {
+                self.follow_end = true;
+            } else {
+                self.follow_end = false;
+                self.save_anchor();
+            }
+        }
+        if self.snapshot_bar.is_none() {
+            let over = self.scrollbar_hit(x, y).map(|(p, _)| p);
+            for p in [Panel::Left, Panel::Right] {
+                self.scroll_state(p).state = if over == Some(p) { BarState::Hover } else { BarState::Rest };
+            }
+        }
+        true
+    }
+
+    fn click(&mut self, x: i32, y: i32) -> bool {
+        if x >= self.left_width() {
+            // thumbnail: the image in full size in the default Windows image viewer
+            if let Some(o) = self.hits_thumbs.iter().find(|(r, _)| r.contains(x, y)).map(|(_, o)| o.clone()) {
+                thumbnails::open(o);
+            }
+            return false;
+        }
+        match self.hits_left.iter().find(|(o, _)| o.contains(x, y)).map(|(_, k)| k.clone()) {
+            Some(Hit::Session(c)) => {
+                self.select(c);
+                self.tick();
+                return true;
+            }
+            Some(Hit::Expand(id)) => {
+                if !self.expanded.remove(&id) {
+                    self.expanded.insert(id);
+                }
+                return true;
+            }
+            Some(Hit::Link(url)) => open_link(&url),
+            None => {}
+        }
+        false
+    }
+}
+
+/// Change time of a file, None when it is missing.
+fn file_mtime(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Caption under the limit bars: the windows with their resets ("5h 23.5% · reset 21:15 · 7d reset <day> 23:00"),
+/// the age of the newest value and whether it is older than LIMIT_STALE_S. A window past its reset says so instead of
+/// an old share.
+fn limit_caption_in(lang: Lang, l: &Limits, t: i64, today: LocalTime, yesterday: LocalTime) -> (String, String, bool) {
+    let mut parts: Vec<String> = Vec::new();
+    let reset = |r: i64| i18n::tf(lang, Key::LimitReset, &[&i18n::when(lang, local_time(r), today, yesterday)]);
+    let (n5, n7) = (i18n::t(lang, Key::Limit5h), i18n::t(lang, Key::Limit7d));
+    if let Some(w) = &l.five_hour {
+        parts.push(if w.is_expired(t) {
+            format!("{n5} {}", i18n::t(lang, Key::LimitAfterReset))
+        } else {
+            match w.resets_at {
+                Some(r) => format!("{n5} {} · {}", i18n::percent(lang, w.percent), reset(r)),
+                None => format!("{n5} {}", i18n::percent(lang, w.percent)),
+            }
+        });
+    }
+    if let Some(w) = &l.seven_day {
+        parts.push(if w.is_expired(t) {
+            format!("{n7} {}", i18n::t(lang, Key::LimitAfterReset))
+        } else {
+            match w.resets_at {
+                Some(r) => format!("{n7} {}", reset(r)),
+                None => format!("{n7} {}", i18n::percent(lang, w.percent)),
+            }
+        });
+    }
+    let (age, stale) = match l.measured_at() {
+        Some(m) if t - m < 60 => (i18n::t(lang, Key::JustNow).to_string(), false),
+        Some(m) => (i18n::tf(lang, Key::LimitAge, &[&i18n::duration(lang, t - m)]), t - m > LIMIT_STALE_S),
+        None => (String::new(), false),
+    };
+    (parts.join(" · "), age, stale)
+}
+
+/// `limit_caption_in` in the current language.
+fn limit_caption(l: &Limits, t: i64, today: LocalTime, yesterday: LocalTime) -> (String, String, bool) {
+    limit_caption_in(i18n::lang(), l, t, today, yesterday)
+}
+
+/// Opens a link in the default browser (a user action; the app itself makes no network call).
+fn open_link(url: &str) {
+    let (op, target) = (ws("open"), ws(url));
+    unsafe { ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+}
+
+fn limit_color(th: &Theme, p: f64) -> u32 {
+    if p >= 90.0 {
+        th.error
+    } else if p >= 75.0 {
+        th.warn
+    } else {
+        th.accent
+    }
+}
+
+fn redraw(h: HWND) {
+    unsafe { InvalidateRect(h, null(), 0) };
+}
+
+fn set_dark_frame(h: HWND, dark: bool) {
+    let v: BOOL = dark as BOOL;
+    unsafe {
+        // attribute 20 exists since Windows 10 20H1, before that the same switch had the number 19
+        if DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const BOOL as *const _, 4) != 0 {
+            DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, &v as *const BOOL as *const _, 4);
+        }
+    }
+}
+
+fn paint_into(h: HWND, dc: HDC) {
+    with_app(|a| {
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(h, &mut rc) };
+        a.width = rc.right - rc.left;
+        a.height = rc.bottom - rc.top;
+        // the surface is reused until the size changes (dragging a scrollbar repaints many times a second)
+        if a.canvas.as_ref().is_none_or(|p| p.w != a.width.max(1) || p.h != a.height.max(1)) {
+            a.canvas = None;
+            a.canvas = Canvas::new(a.width, a.height);
+        }
+        if let Some(p) = a.canvas.take() {
+            a.draw(&p);
+            unsafe { BitBlt(dc, 0, 0, a.width, a.height, p.dc, 0, 0, SRCCOPY) };
+            a.canvas = Some(p);
+        }
+    });
+}
+
+/// Opens the window (or brings an already open one to the front) and returns the exit code.
+/// Appends the items to a Win32 menu (submenus are created here and destroyed with the parent).
+unsafe fn append_items(menu: HMENU, items: &[MenuItem]) {
+    for it in items {
+        let text = ws(&it.text);
+        if it.separator {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        } else if !it.children.is_empty() {
+            let sub = CreatePopupMenu();
+            append_items(sub, &it.children);
+            AppendMenuW(menu, MF_POPUP | if it.enabled { 0 } else { MF_GRAYED }, sub as usize, text.as_ptr());
+        } else {
+            let flags = MF_STRING | if it.enabled { 0 } else { MF_GRAYED } | if it.checked { MF_CHECKED } else { 0 };
+            AppendMenuW(menu, flags, it.id as usize, text.as_ptr());
+        }
+    }
+}
+
+/// Right click on the tray icon: the menu at the mouse, then its command.
+unsafe fn show_tray_menu(h: HWND) {
+    let cli_found = setup::cli_path().is_some_and(|p| p.is_file());
+    let Some(items) = with_app(|a| tray_menu::build(&a.menu_accounts(), cli_found, a.demo.is_some())) else { return };
+    let menu = CreatePopupMenu();
+    if menu == 0 {
+        return;
+    }
+    append_items(menu, &items);
+    // without the foreground window the menu would not close on a click elsewhere
+    SetForegroundWindow(h);
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    let id = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, h, null());
+    PostMessageW(h, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if let Some(cmd) = tray_menu::command(id.max(0) as u32) {
+        run_menu_command(h, cmd);
+    }
+}
+
+unsafe fn message_box(h: HWND, text: &str, caption: &str, kind: u32) -> i32 {
+    let (t, c) = (ws(text), ws(caption));
+    MessageBoxW(h, t.as_ptr(), c.as_ptr(), kind | MB_SETFOREGROUND)
+}
+
+unsafe fn open_path(p: &Path) {
+    let (op, target) = (ws("open"), ws(&p.to_string_lossy()));
+    ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+}
+
+unsafe fn run_menu_command(h: HWND, cmd: MenuCmd) {
+    match cmd {
+        MenuCmd::Show => show_window_front(h),
+        MenuCmd::Quit => {
+            DestroyWindow(h);
+        }
+        MenuCmd::Settings => open_settings(h),
+        MenuCmd::OpenConfigFolder => {
+            if let Some(dir) = with_app(|a| a.config_folder()).flatten() {
+                // created only on this click of the user
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    open_path(&dir);
+                }
+            }
+        }
+        MenuCmd::Toggle(i) => toggle_account(h, i),
+    }
+}
+
+/// "Enable limits and alerts" for one account: off or partly on asks for consent and enables, on asks and undoes.
+unsafe fn toggle_account(h: HWND, i: usize) {
+    let Some(Some((dir, name, data))) = with_app(|a| {
+        let u = a.accounts.get(i).filter(|_| a.demo.is_none())?;
+        Some((u.dir.clone(), u.name.clone(), a.data_dir.clone()))
+    }) else {
+        return;
+    };
+    toggle_folder(h, &dir, &name, data);
+}
+
+/// The theme of the main window (None while it is busy or gone).
+pub(crate) fn main_theme() -> Option<Theme> {
+    with_app(|a| a.theme)
+}
+
+/// Account folders the main window shows and their names.
+pub(crate) fn shown_accounts() -> Option<Vec<(PathBuf, String)>> {
+    with_app(|a| a.accounts.iter().map(|u| (u.dir.clone(), u.name.clone())).collect())
+}
+
+/// The settings window saved config.json: read it now instead of on the next tick.
+pub(crate) fn config_saved() {
+    if let Some(h) = with_app(|a| {
+        a.tick();
+        a.hwnd
+    }) {
+        redraw(h);
+    }
+}
+
+pub(crate) fn dark_frame(h: HWND, dark: bool) {
+    set_dark_frame(h, dark);
+}
+
+/// Opens the settings window with what the main window knows.
+fn open_settings(h: HWND) {
+    let ctx = with_app(|a| crate::settings_window::Context {
+        owner: h,
+        path: if a.demo.is_some() { None } else { a.config_path.clone() },
+        // in the demo the window runs on the made-up settings
+        demo: a.demo.as_ref().map(|_| a.config.clone()),
+        data: a.data_dir.clone(),
+        shown: a.accounts.iter().map(|u| (u.dir.clone(), u.name.clone())).collect(),
+        theme: a.theme,
+        scale: a.scale,
+    });
+    if let Some(ctx) = ctx {
+        crate::settings_window::open(ctx);
+    }
+}
+
+/// Enable (with consent) or undo the limits and alerts of one account folder; `h` owns the questions.
+pub(crate) unsafe fn toggle_folder(h: HWND, dir: &Path, name: &str, data: Option<PathBuf>) {
+    let (dir, name) = (dir.to_path_buf(), name.to_string());
+    let settings = dir.join("settings.json");
+    let caption = i18n::tr(Key::ConsentTitle);
+    let ask = |text: &str| message_box(h, text, caption, MB_YESNO | MB_ICONQUESTION) == IDYES;
+    let result: Result<Option<String>, String> = match data {
+        None => Err(setup::SetupError::NoDataFolder.to_string()),
+        // On and partly on both offer Undo: a second Enable is not needed to get our entries out
+        Some(data) if setup::status(&dir, &data).has_ours() => {
+            let body = match setup::status(&dir, &data) {
+                setup::SetupStatus::Partial(missing) => i18n::trf(Key::UndoPartialBody, &[&name, &missing.join(", "), &settings.display().to_string()]),
+                _ => i18n::trf(Key::UndoBody, &[&name, &settings.display().to_string()]),
+            };
+            if ask(&body) {
+                setup::undo(&dir, &data)
+                    .map(|o| Some(i18n::trf(if o == setup::UndoOutcome::NothingToUndo { Key::SetupNothing } else { Key::UndoDone }, &[&name])))
+                    .map_err(|e| e.to_string())
+            } else {
+                Ok(None)
+            }
+        }
+        Some(data) => match setup::cli_path().filter(|p| p.is_file()) {
+            None => Err(setup::SetupError::NoCli.to_string()),
+            Some(cli) => {
+                let shell = setup::ShellKind::detect();
+                // only the plan the user saw is written; when settings.json changed while the question was open
+                // (Claude Code saved it), the question comes again with the new plan
+                let mut result = Err(setup::SetupError::ChangedMeanwhile.to_string());
+                for _ in 0..3 {
+                    result = match setup::plan_enable(&dir, &cli, shell) {
+                        Err(e) => Err(e.to_string()),
+                        Ok(plan) if plan.already_on => Ok(Some(i18n::trf(Key::SetupNothing, &[&name]))),
+                        Ok(plan) => {
+                            if ask(&tray_menu::consent_body(i18n::lang(), &dir, &plan)) {
+                                match setup::enable_planned(&dir, &cli, shell, &data, now(), &plan) {
+                                    Err(setup::SetupError::ChangedMeanwhile) => continue,
+                                    r => r
+                                        .map(|o| {
+                                            Some(i18n::trf(if o == setup::EnableOutcome::AlreadyOn { Key::SetupNothing } else { Key::SetupDone }, &[&name]))
+                                        })
+                                        .map_err(|e| e.to_string()),
+                                }
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                    };
+                    break;
+                }
+                result
+            }
+        },
+    };
+    match result {
+        Ok(Some(text)) => {
+            with_app(|a| {
+                a.pending_balloon_session = None;
+                a.balloon(&text);
+            });
+        }
+        Ok(None) => {}
+        Err(e) => {
+            message_box(h, &i18n::trf(Key::SetupFailed, &[&settings.display().to_string(), &e]), caption, MB_ICONERROR);
+        }
+    }
+}
+
+pub fn run(v: Options) -> i32 {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let test_mode = v.snapshot.is_some();
+        // a test instance exists only with --demo: it must never read the real home next to a tray icon
+        let test_instance = v.test_instance && v.demo.is_some();
+        let class = ws(if test_mode || test_instance {
+            TEST_CLASS_NAME
+        } else if v.demo.is_some() {
+            DEMO_CLASS_NAME
+        } else {
+            CLASS_NAME
+        });
+        WM_TASKBARCREATED.store(RegisterWindowMessageW(ws("TaskbarCreated").as_ptr()), std::sync::atomic::Ordering::Relaxed);
+        if !test_mode && !test_instance {
+            let running = FindWindowW(class.as_ptr(), null());
+            if running != 0 {
+                // a second start with --tray (for example another run after Windows start) does not open the window
+                if !v.tray_only {
+                    show_window_front(running);
+                }
+                return 0;
+            }
+        }
+        let inst = GetModuleHandleW(null());
+        let icon = draw::icon_from_ico(draw::ICON_BYTES, GetSystemMetrics(SM_CXICON).max(16));
+        let icon_small = draw::icon_from_ico(draw::ICON_BYTES, GetSystemMetrics(SM_CXSMICON).max(16));
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: inst,
+            hIcon: icon,
+            hCursor: LoadCursorW(0, IDC_ARROW as *const u16),
+            hbrBackground: 0,
+            lpszMenuName: null(),
+            lpszClassName: class.as_ptr(),
+            hIconSm: icon_small,
+        };
+        RegisterClassExW(&wc);
+        let scale = GetDpiForSystem().max(96) as f32 / 96.0;
+        let title = ws(APP_NAME);
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            (v.width as f32 * scale) as i32,
+            (v.height as f32 * scale) as i32,
+            0,
+            0,
+            inst,
+            null_mut(),
+        );
+        if hwnd == 0 {
+            return 1;
+        }
+        let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let mut app = App::new(hwnd, scale, &v, icon_small);
+        app.apply_language();
+        if v.demo.is_some() {
+            SetWindowTextW(hwnd, ws(i18n::tr(Key::DemoTitle)).as_ptr());
+        }
+        // two worker threads for thumbnails (decoding off the window thread)
+        app.decoder = Some(Decoder::new(2, hwnd, WM_THUMBNAIL));
+        set_dark_frame(hwnd, app.theme.dark);
+        if !test_mode {
+            app.add_tray();
+            // with --tray the icon is the only way into the window: when the taskbar has not accepted it yet after sign-in (or
+            // Explorer crashed), the timer tries to add it again every second
+            TRAY_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        app.tick();
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        SetTimer(hwnd, TIMER_TICK, 1000, null());
+        if test_mode {
+            SetTimer(hwnd, TIMER_SNAPSHOT, 2500, null());
+        }
+        // With --tray ShowWindow is not called at start at all: the first ShowWindow call takes its state from STARTUPINFO
+        // (the shortcut), so even SW_HIDE would show the window. The first ShowWindow comes from a click on the icon.
+        if !v.tray_only || test_mode {
+            ShowWindow(hwnd, if test_mode { SW_SHOWNOACTIVATE } else { SW_SHOW });
+            UpdateWindow(hwnd);
+        }
+        if test_mode && v.settings {
+            open_settings(hwnd);
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if test_mode {
+            let ok = APP.with(|a| a.borrow().as_ref().map(|a| a.snapshot.is_none())).unwrap_or(false);
+            return if ok { 0 } else { 2 };
+        }
+        0
+    }
+}
+
+/// Snapshot of the whole window (with the frame) via PrintWindow into a BMP.
+fn take_snapshot(h: HWND, path: &Path) -> Result<String, String> {
+    unsafe {
+        let mut rc = RECT::default();
+        GetWindowRect(h, &mut rc);
+        let (w, hh) = (rc.right - rc.left, rc.bottom - rc.top);
+        let p = Canvas::new(w, hh).ok_or("canvas")?;
+        if PrintWindow(h, p.dc, PW_RENDERFULLCONTENT) == 0 {
+            return Err("PrintWindow failed".into());
+        }
+        draw::save_bmp(path, &p.snapshot_pixels(), w, hh).map_err(|e| e.to_string())?;
+        Ok(format!("{w} x {hh} px"))
+    }
+}
+
+unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Explorer restarted: the icon is gone without any notice, add it again (registered messages are not constants)
+    let taskbar_created = WM_TASKBARCREATED.load(std::sync::atomic::Ordering::Relaxed);
+    if msg != 0 && msg == taskbar_created {
+        if TRAY_WANTED.load(std::sync::atomic::Ordering::Relaxed) {
+            with_app(|a| a.on_taskbar_created());
+        }
+        return 0;
+    }
+    match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(h, &mut ps);
+            paint_into(h, dc);
+            EndPaint(h, &ps);
+            0
+        }
+        WM_PRINTCLIENT => {
+            paint_into(h, wp as HDC);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_SIZE => {
+            redraw(h);
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let mi = lp as *mut MINMAXINFO;
+            let scale = GetDpiForWindow(h).max(96) as f32 / 96.0;
+            (*mi).ptMinTrackSize = POINT { x: (760.0 * scale) as i32, y: (480.0 * scale) as i32 };
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wp & 0xFFFF) as u32;
+            with_app(|a| a.set_scale(new_dpi as f32 / 96.0));
+            let rc = lp as *const RECT;
+            SetWindowPos(h, 0, (*rc).left, (*rc).top, (*rc).right - (*rc).left, (*rc).bottom - (*rc).top, SWP_NOZORDER | SWP_NOACTIVATE);
+            redraw(h);
+            0
+        }
+        WM_SETTINGCHANGE => {
+            let theme = Theme::from_windows();
+            let lines = wheel_scroll_lines();
+            with_app(|a| a.wheel_lines = lines);
+            let changed = with_app(|a| {
+                let z = a.snapshot.is_none() && (a.theme.dark != theme.dark || a.theme.accent != theme.accent);
+                if z {
+                    a.theme = theme;
+                }
+                z
+            });
+            if changed == Some(true) {
+                set_dark_frame(h, theme.dark);
+                redraw(h);
+            }
+            DefWindowProcW(h, msg, wp, lp)
+        }
+        WM_THUMBNAIL => {
+            if with_app(|a| a.take_thumbnails()) == Some(true) {
+                redraw(h);
+            }
+            0
+        }
+        WM_COSTS => {
+            if with_app(|a| a.take_costs()) == Some(true) {
+                redraw(h);
+            }
+            0
+        }
+        WM_SETCURSOR => {
+            if (lp & 0xFFFF) as u32 == HTCLIENT {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                ScreenToClient(h, &mut pt);
+                if with_app(|a| a.hits_thumbs.iter().any(|(r, _)| r.contains(pt.x, pt.y))) == Some(true) {
+                    SetCursor(LoadCursorW(0, IDC_HAND as *const u16));
+                    return 1;
+                }
+            }
+            DefWindowProcW(h, msg, wp, lp)
+        }
+        WM_TIMER => {
+            if wp == TIMER_SCROLL_REPEAT {
+                // a held click on the track: after the first delay a page step every REPEAT_NEXT_MS towards the mouse,
+                // until the thumb reaches it; the timer runs until the capture ends, so moving the mouse further along the
+                // held track continues the steps (as the Windows scrollbar)
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                ScreenToClient(h, &mut pt);
+                match with_app(|a| a.repeat.map(|_| a.repeat_step(pt.y))).flatten() {
+                    Some(moved) => {
+                        SetTimer(h, TIMER_SCROLL_REPEAT, REPEAT_NEXT_MS, null());
+                        if moved {
+                            redraw(h);
+                        }
+                    }
+                    None => {
+                        KillTimer(h, TIMER_SCROLL_REPEAT);
+                    }
+                }
+                return 0;
+            }
+            if wp == TIMER_SNAPSHOT {
+                // a test snapshot waits until the thumbnails are read and the first cost count is done (at most 15 s, the
+                // count of a large real home at most 60 s)
+                let keep_waiting = with_app(|a| {
+                    a.snapshot_wait += 1;
+                    let thumbs = a.decoder.as_ref().is_some_and(|d| d.busy())
+                        || a.target_session.is_some()
+                        || a.target_row.is_some()
+                        || (a.search.active() && !a.search.done);
+                    if a.search.active() && a.search_worker.is_none() {
+                        a.search_request();
+                    }
+                    a.take_search();
+                    let counting = a.costs.as_ref().is_some_and(|c| !c.ready());
+                    (thumbs && a.snapshot_wait <= 30) || (counting && a.snapshot_wait <= 120)
+                });
+                if keep_waiting == Some(true) {
+                    SetTimer(h, TIMER_SNAPSHOT, 500, null());
+                    return 0;
+                }
+                KillTimer(h, TIMER_SNAPSHOT);
+                let target = with_app(|a| a.snapshot.clone()).flatten();
+                // --snapshot-settings: the settings window instead of the main one
+                let shot = crate::settings_window::hwnd().unwrap_or(h);
+                if let Some(c) = target {
+                    match take_snapshot(shot, &c) {
+                        Ok(t) => {
+                            println!("Snapshot {}: {t}", c.display());
+                            with_app(|a| a.snapshot = None);
+                        }
+                        Err(e) => eprintln!("Snapshot failed: {e}"),
+                    }
+                }
+                DestroyWindow(h);
+                return 0;
+            }
+            if TRAY_WANTED.load(std::sync::atomic::Ordering::Relaxed) {
+                with_app(|a| {
+                    if !a.tray {
+                        a.add_tray();
+                    }
+                });
+            }
+            if with_app(|a| a.tick()) == Some(true) {
+                redraw(h);
+            }
+            0
+        }
+        WM_TRAY => {
+            let event = (lp & 0xFFFF) as u32;
+            if event == NIN_BALLOONUSERCLICK {
+                with_app(|a| a.balloon_clicked());
+                redraw(h);
+                show_window_front(h);
+            } else if event == WM_LBUTTONDOWN {
+                let foreground = GetForegroundWindow() == h;
+                TOGGLE.with(|p| p.borrow_mut().press(ms(), foreground));
+            } else if event == WM_LBUTTONUP_TRAY {
+                let (visible, min, front) = (IsWindowVisible(h) != 0, IsIconic(h) != 0, GetForegroundWindow() == h);
+                match TOGGLE.with(|p| p.borrow_mut().click(ms(), visible, min, front)) {
+                    TrayAction::Hide => {
+                        ShowWindow(h, SW_HIDE);
+                    }
+                    TrayAction::Show => show_window_front(h),
+                }
+            } else if event == WM_RBUTTONUP {
+                show_tray_menu(h);
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            TOGGLE.with(|p| {
+                let mut p = p.borrow_mut();
+                if (wp & 0xFFFF) == WA_INACTIVE {
+                    p.deactivated(ms());
+                } else {
+                    p.activated();
+                }
+            });
+            DefWindowProcW(h, msg, wp, lp)
+        }
+        // the class has CS_DBLCLKS: a quick second click comes as a double click and must act like a press too
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let (x, y) = mouse_pos(lp);
+            match with_app(|a| a.mouse_down(x, y)) {
+                Some(MouseDown::Drag) => {
+                    SetCapture(h);
+                    redraw(h);
+                }
+                Some(MouseDown::Repeat) => {
+                    SetCapture(h);
+                    SetTimer(h, TIMER_SCROLL_REPEAT, REPEAT_FIRST_MS, null());
+                    redraw(h);
+                }
+                Some(MouseDown::Redraw) => redraw(h),
+                _ => {}
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse_pos(lp);
+            let (changed, track) = with_app(|a| {
+                let track = !a.tracking_mouse;
+                a.tracking_mouse = true;
+                (a.mouse_move(x, y), track)
+            })
+            .unwrap_or((false, false));
+            if track {
+                // ask for WM_MOUSELEAVE, so the bars get thin again when the mouse leaves the window
+                let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+                TrackMouseEvent(&mut t);
+            }
+            if changed {
+                redraw(h);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if with_app(|a| a.mouse_leave()) == Some(true) {
+                redraw(h);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            // the end of dragging and repeating is handled in WM_CAPTURECHANGED (also when the capture is lost otherwise);
+            // ReleaseCapture is called outside the App borrow because it sends that message at once
+            if with_app(|a| a.drag.is_some() || a.repeat.is_some()) == Some(true) && GetCapture() == h {
+                ReleaseCapture();
+            }
+            0
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            KillTimer(h, TIMER_SCROLL_REPEAT);
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            ScreenToClient(h, &mut pt);
+            if with_app(|a| a.end_capture(pt.x, pt.y)) == Some(true) {
+                redraw(h);
+            }
+            if msg == WM_CANCELMODE {
+                if GetCapture() == h {
+                    ReleaseCapture();
+                }
+                return DefWindowProcW(h, msg, wp, lp);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+            // the wheel position is in screen coordinates
+            let (sx, sy) = mouse_pos(lp);
+            let mut pt = POINT { x: sx, y: sy };
+            ScreenToClient(h, &mut pt);
+            with_app(|a| a.wheel(pt.x, delta));
+            redraw(h);
+            0
+        }
+        WM_CHAR => {
+            if with_app(|a| a.search_char(wp as u16)) == Some(true) {
+                redraw(h);
+            }
+            0
+        }
+        WM_SEARCH => {
+            if with_app(|a| a.take_search()) == Some(true) {
+                redraw(h);
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            let (ctrl, shift) = (key_down(VK_CONTROL), key_down(VK_SHIFT));
+            // Ctrl+, opens the settings (VK_OEM_COMMA)
+            if ctrl && wp == 0xBC {
+                open_settings(h);
+            } else if with_app(|a| a.search_key(wp, ctrl, shift)) == Some(true) {
+                redraw(h);
+            } else if wp == VK_F5 {
+                // the anchor stays from the last drawing (heights after the tick are not recomputed yet)
+                with_app(|a| a.tick());
+                redraw(h);
+            } else if with_app(|a| a.key(wp)) == Some(true) {
+                redraw(h);
+            }
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(h, TIMER_TICK);
+            with_app(|a| a.remove_tray());
+            // stop the thumbnail worker threads and wait for them (outside the App borrow)
+            let decoder = with_app(|a| a.decoder.take()).flatten();
+            drop(decoder);
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_and_color() {
+        assert_eq!(i18n::percent(Lang::En, 82.34), "82.3%");
+        assert!(i18n::percent(Lang::Sk, 82.34).starts_with("82,3"));
+        let th = Theme::new(false, None);
+        assert_eq!(limit_color(&th, 91.0), th.error);
+        assert_eq!(limit_color(&th, 80.0), th.warn);
+        assert_eq!(limit_color(&th, 10.0), th.accent);
+        // Shell_NotifyIconW rejects a structure of another size (64-bit Windows: 976 bytes)
+        assert_eq!(std::mem::size_of::<NOTIFYICONDATAW>(), 976);
+    }
+
+    #[test]
+    fn row_state_priority() {
+        assert_eq!(row_state(true, Some(Wait::Approval)), RowState::Approval);
+        assert_eq!(row_state(false, Some(Wait::Approval)), RowState::Approval);
+        assert_eq!(row_state(true, Some(Wait::Reply)), RowState::Reply);
+        assert_eq!(row_state(false, Some(Wait::Reply)), RowState::Reply);
+        assert_eq!(row_state(true, None), RowState::Running);
+        assert_eq!(row_state(false, None), RowState::Done);
+        assert_eq!(wait_text(None, 100), None);
+        assert!(wait_text(Some((Wait::Approval, 40_000)), 100).is_some_and(|s| s.contains(" · ")));
+        assert_eq!(tip_text(0), "TrayHawk");
+    }
+
+    #[test]
+    fn balloon_once_per_wait() {
+        let notice = |since_ms: i64, watch: bool| WaitNotice {
+            account_id: "a1".into(),
+            session_id: "s1".into(),
+            since_ms,
+            wait: Wait::Approval,
+            watch,
+            account: "work".into(),
+            title: "Fix the build".into(),
+            path: PathBuf::from(r"C:\x\s1.jsonl"),
+        };
+        let mut seen = HashSet::new();
+        let started = 1_000_000;
+        let first = waiting_balloons(&[notice(1_005_000, true)], started, true, &mut seen);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].0.contains("work") && first[0].0.contains("Fix the build"));
+        assert_eq!(first[0].1, PathBuf::from(r"C:\x\s1.jsonl"));
+        // the next tick: nothing again
+        assert!(waiting_balloons(&[notice(1_005_000, true)], started, true, &mut seen).is_empty());
+        // a new wait of the same session later: once more
+        assert_eq!(waiting_balloons(&[notice(1_009_000, true)], started, true, &mut seen).len(), 1);
+        // older than the window start, not watched, or switched off: nothing
+        let mut fresh = HashSet::new();
+        assert!(waiting_balloons(&[notice(999_000, true)], started, true, &mut fresh).is_empty());
+        assert!(waiting_balloons(&[notice(1_005_000, false)], started, true, &mut fresh).is_empty());
+        assert!(waiting_balloons(&[notice(1_005_000, true)], started, false, &mut fresh).is_empty());
+        assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn limit_captions() {
+        let t = 1_796_670_000;
+        let (today, yesterday) = (local_time(t), local_time(t - 86400));
+        let w = |percent: f64, resets_at: Option<i64>, measured_at: i64| Some(LimitWindow { percent, resets_at, measured_at: Some(measured_at) });
+        let five_reset = t + 2 * 3600;
+        let l = Limits { five_hour: w(23.5, Some(five_reset), t - 240), seven_day: w(41.2, Some(t + 3 * 86400), t - 300), ..Default::default() };
+        let (line, age, stale) = limit_caption(&l, t, today, yesterday);
+        assert!(line.starts_with(&format!("5h 23.5% · reset {}", when(local_time(five_reset), today, yesterday))), "{line}");
+        assert!(line.contains(" · 7d reset "), "{line}");
+        assert_eq!((age.as_str(), stale), ("4 min ago", false));
+        // past the reset: no old share; older than 6 hours: stale
+        let old = Limits { five_hour: w(90.0, Some(t - 10), t - 7 * 3600), seven_day: w(41.2, None, t - 7 * 3600), ..Default::default() };
+        let (line, age, stale) = limit_caption(&old, t, today, yesterday);
+        assert_eq!(line, "5h after reset · 7d 41.2%");
+        assert_eq!((age.as_str(), stale), ("7 h 00 min ago", true));
+        let fresh = Limits { seven_day: w(5.0, None, t - 20), ..Default::default() };
+        assert_eq!(limit_caption(&fresh, t, today, yesterday), ("7d 5.0%".to_string(), "just now".to_string(), false));
+        // Slovak: decimal comma, a space before the percent sign, "pred" for the age
+        let (line, age, _) = limit_caption_in(Lang::Sk, &old, t, today, yesterday);
+        assert_eq!(line, format!("5h {} · 7d {}", i18n::t(Lang::Sk, Key::LimitAfterReset), i18n::percent(Lang::Sk, 41.2)));
+        assert_eq!(age, i18n::tf(Lang::Sk, Key::LimitAge, &["7 h 00 min"]));
+        assert_eq!(limit_caption(&Limits::default(), t, today, yesterday), (String::new(), String::new(), false));
+    }
+
+    #[test]
+    fn limits_hint_is_a_link_and_header_grows() {
+        // an App without a window: one subscription account without limits, one with both windows, one API account
+        let v = Options {
+            snapshot: None,
+            width: 1240,
+            height: 820,
+            dark: Some(false),
+            session: None,
+            row: None,
+            tray_only: false,
+            config: None,
+            lang: None,
+            scrollbar: None,
+            scroll: None,
+            demo: None,
+            test_instance: false,
+            search: None,
+            settings: false,
+        };
+        let mut a = App::new(0, 1.0, &v, 0);
+        a.width = 1240;
+        a.height = 820;
+        let t = 1_796_670_000;
+        let off = Account::sample(r"C:\Users\Alice\.claude-off", "off");
+        let mut on = Account::sample(r"C:\Users\Alice\.claude", "on");
+        on.limits = Limits {
+            five_hour: Some(LimitWindow { percent: 23.5, resets_at: Some(t + 600), measured_at: Some(t - 60) }),
+            seven_day: Some(LimitWindow { percent: 41.2, resets_at: Some(t + 86400), measured_at: Some(t - 60) }),
+            ..Default::default()
+        };
+        let mut api = Account::sample(r"C:\Users\Alice\.claude-billing", "api");
+        api.kind = crate::config::AccountKind::Api;
+        let canvas = Canvas::new(a.width, a.height).unwrap();
+        let (today, yesterday) = (local_time(t), local_time(t - 86400));
+        let y_off = a.draw_limits_header(&canvas, &off, 0, t, today, yesterday);
+        assert!(matches!(a.hits_left.last(), Some((_, Hit::Link(url))) if url == LIMITS_DOCS_URL));
+        let links = a.hits_left.len();
+        let y_on = a.draw_limits_header(&canvas, &on, 0, t, today, yesterday);
+        assert_eq!(a.hits_left.len(), links, "no link when limits are known");
+        assert!(y_on > y_off, "two bars and the caption need more room: {y_on} vs {y_off}");
+        assert_eq!(a.draw_api_header(&canvas, &api, 0), y_off, "an API header keeps its old height");
+        // an account whose status line runs without limits gets no link
+        let mut waiting = off.clone();
+        waiting.limits.status_seen_at = Some(t);
+        a.draw_limits_header(&canvas, &waiting, 0, t, today, yesterday);
+        assert_eq!(a.hits_left.len(), links);
+    }
+
+    fn options(demo: Option<crate::demo::DemoEnv>) -> Options {
+        Options {
+            snapshot: None,
+            width: 1240,
+            height: 820,
+            dark: Some(false),
+            session: None,
+            row: None,
+            tray_only: false,
+            config: Some(PathBuf::from("C:\\does-not-exist\\config.json")),
+            lang: None,
+            scrollbar: None,
+            scroll: None,
+            demo,
+            test_instance: false,
+            search: None,
+            settings: false,
+        }
+    }
+
+    #[test]
+    fn taskbar_created_adds_icon_again() {
+        // no window (hwnd 0): adding fails, but the attempt is made and counted
+        let mut a = App::new(0, 1.0, &options(None), 0);
+        a.tray = true;
+        a.on_taskbar_created();
+        assert_eq!(a.tray_adds, 1);
+        assert!(!a.tray);
+        a.on_taskbar_created();
+        assert_eq!(a.tray_adds, 2);
+    }
+
+    #[test]
+    fn demo_reads_only_the_demo_folders() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-window-demo-{}", std::process::id()));
+        let env = crate::demo::prepare(&d, 1, crate::demo::DEMO_NOW, None).unwrap();
+        let mut a = App::new(0, 1.0, &options(Some(env.clone())), 0);
+        // never the real home, CLAUDE_CONFIG_DIR, --config or %LOCALAPPDATA%\TrayHawk
+        assert_eq!(a.home.as_deref(), Some(env.home.as_path()));
+        assert_eq!(a.env_config_dir, None);
+        assert_eq!(a.config_path, None);
+        assert_eq!(a.data_dir.as_deref(), Some(env.data.as_path()));
+        assert_eq!(a.config, env.config);
+        assert_eq!(a.config_folder(), Some(env.root.clone()));
+        a.tick();
+        assert_eq!(a.accounts.len(), 3);
+        assert!(a.accounts.iter().all(|u| u.dir.starts_with(&env.root)));
+        assert!(a.sessions.iter().all(|s| s.path.starts_with(&env.root)));
+        // the menu never reads settings.json in the demo, and its submenu is grayed
+        assert!(a.menu_accounts().iter().all(|m| !m.on));
+        let m = tray_menu::build_in(Lang::En, &a.menu_accounts(), true, a.demo.is_some());
+        assert!(!m[2].children[0].enabled);
+        // without the demo: the given settings path and the real environment
+        let b = App::new(0, 1.0, &options(None), 0);
+        assert_eq!(b.config_path, Some(PathBuf::from("C:\\does-not-exist\\config.json")));
+        assert!(b.demo.is_none());
+        crate::demo::cleanup(&env);
+    }
+
+    /// An App without a Win32 window: a timeline with a step that reads an image, followed by 120 text steps.
+    fn app_with_image(d: &Path, scale: f32) -> (App, Canvas) {
+        std::fs::create_dir_all(d).unwrap();
+        let jsonl = d.join("rel.jsonl");
+        let mut t = String::from("{\"type\":\"assistant\",\"timestamp\":\"2026-12-07T21:00:00.000Z\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_A\",\"name\":\"Read\",\"input\":{\"file_path\":\"C:\\\\missing\\\\a.png\"}}]}}\n");
+        for i in 0..120 {
+            t += &format!("{{\"type\":\"assistant\",\"timestamp\":\"2026-12-07T21:00:{:02}.000Z\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"step {i}\"}}]}}}}\n", 1 + i % 50);
+        }
+        std::fs::write(&jsonl, t).unwrap();
+        let v = Options {
+            snapshot: None,
+            width: 1240,
+            height: 820,
+            dark: Some(false),
+            session: None,
+            row: None,
+            tray_only: false,
+            config: None,
+            lang: None,
+            scrollbar: None,
+            scroll: None,
+            demo: None,
+            test_instance: false,
+            search: None,
+            settings: false,
+        };
+        let mut a = App::new(0, scale, &v, 0);
+        a.width = (1240.0 * scale) as i32;
+        a.height = (820.0 * scale) as i32;
+        a.selected = Some(jsonl.clone());
+        let mut p = Timeline::new(&jsonl);
+        p.refresh(&[]);
+        a.timeline = Some(p);
+        let canvas = Canvas::new(a.width, a.height).unwrap();
+        (a, canvas)
+    }
+
+    #[test]
+    fn row_heights_with_thumbnail() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-row-heights-{}", std::process::id()));
+        let (mut a, canvas) = app_with_image(&d, 1.0);
+        a.draw_timeline(&canvas, now());
+        let i = a.timeline.as_ref().unwrap().rows.iter().position(|r| r.step.image.is_some()).unwrap();
+        let plain = a.row_heights[i + 1];
+        // until the thumbnail is read: the whole frame 240 px + gap 8
+        assert_eq!(a.row_heights[i], plain + 240 + 8);
+        assert!(a.follow_end && a.right.offset > 0, "auto-follow to the end");
+        // the thumbnail is read (1920 × 1080 → 360 × 203): the row gets lower and a scroll at the end stays at the end
+        let o = a.timeline.as_ref().unwrap().rows[i].step.image.clone().unwrap();
+        a.image_sizes.insert(source_key(&o), (1920, 1080));
+        a.changed_images.insert(image_id(&o));
+        a.draw_timeline(&canvas, now());
+        assert_eq!(a.row_heights[i], plain + 203 + 8);
+        let total: i32 = a.row_heights.iter().sum();
+        let max = (total - (a.height - a.right_head_h() - a.dp(8.0)) + a.dp(16.0)).max(0);
+        assert_eq!(a.right.offset, max, "at the end, also after a height change");
+        // the user scrolled to the middle (like the wheel); a thumbnail above the visible part changes height: the content does not jump
+        a.follow_end = false;
+        a.right.offset = 400;
+        a.save_anchor();
+        let first_visible = |a: &App| {
+            let mut above = 0;
+            let tl = a.timeline.as_ref().unwrap();
+            for (i, &v) in a.row_heights.iter().enumerate() {
+                if above + v > a.right.offset {
+                    return (tl.rows[i].step.text.clone(), a.right.offset - above);
+                }
+                above += v;
+            }
+            unreachable!()
+        };
+        let before = first_visible(&a);
+        a.image_sizes.insert(source_key(&o), (1080, 1920));
+        a.changed_images.insert(image_id(&o));
+        a.draw_timeline(&canvas, now());
+        assert_eq!(a.row_heights[i], plain + 240 + 8);
+        assert_eq!(a.right.offset, 400 + 37, "the offset moves by the height change of the row above");
+        assert_eq!(first_visible(&a), before, "the same row at the same place");
+        // an agent appends older steps (reordering, all heights anew) while a thumbnail is read: the content under the eyes stays
+        let jsonl = d.join("rel.jsonl");
+        let mut t = std::fs::read_to_string(&jsonl).unwrap();
+        for k in 0..3 {
+            t += &format!("{{\"type\":\"assistant\",\"timestamp\":\"2026-12-07T20:59:0{k}.000Z\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"older {k}\"}}]}}}}\n");
+        }
+        std::fs::write(&jsonl, t).unwrap();
+        a.timeline.as_mut().unwrap().refresh(&[]);
+        assert!(a.timeline.as_ref().unwrap().reordered);
+        a.image_sizes.insert(source_key(&o), (1920, 1080));
+        a.changed_images.insert(image_id(&o));
+        a.draw_timeline(&canvas, now());
+        assert_eq!(first_visible(&a), before, "after reordering and a thumbnail change the same row stays in place");
+        assert_eq!(a.right.offset, 400 + 3 * plain);
+        // image missing: a quiet text, the row is only one line higher
+        let i = a.timeline.as_ref().unwrap().rows.iter().position(|r| r.step.image.is_some()).unwrap();
+        a.thumb_errors.insert(thumb_key(&o, a.thumb_frame()), (thumbnails::ThumbError::Missing, now()));
+        assert!(a.thumb_request(&o).is_none(), "a fresh error is not retried at once");
+        a.changed_images.insert(image_id(&o));
+        a.draw_timeline(&canvas, now());
+        assert_eq!(a.row_heights[i], plain + 18 + 8);
+        assert_eq!(first_visible(&a), before);
+        // End: back to the end
+        a.follow_end = true;
+        a.draw_timeline(&canvas, now());
+        assert!(a.anchor.is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn anchor_below_partially_visible_thumbnail() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-anchor-{}", std::process::id()));
+        let (mut a, canvas) = app_with_image(&d, 1.0);
+        a.draw_timeline(&canvas, now());
+        // at the top only the bottom 16 px of the row with a thumbnail are visible (still a 240 px frame), below it the first whole row
+        a.follow_end = false;
+        a.right.offset = a.row_heights[0] - 16;
+        a.save_anchor();
+        let below = a.row_heights[0] - a.right.offset;
+        let o = a.timeline.as_ref().unwrap().rows[0].step.image.clone().unwrap();
+        a.image_sizes.insert(source_key(&o), (1920, 1080));
+        a.changed_images.insert(image_id(&o));
+        a.draw_timeline(&canvas, now());
+        assert_eq!(a.row_heights[0] - a.right.offset, below, "the row below the thumbnail stayed in place");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_by_dpi_and_requests() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-dpi-{}", std::process::id()));
+        let (mut a, canvas) = app_with_image(&d, 1.5);
+        assert_eq!(a.thumb_frame(), (540, 360), "360 × 240 scaled by DPI");
+        a.draw_timeline(&canvas, now());
+        let i = a.timeline.as_ref().unwrap().rows.iter().position(|r| r.step.image.is_some()).unwrap();
+        assert_eq!(a.row_heights[i] - a.row_heights[i + 1], 360 + 12);
+        // a thumbnail in memory is not requested again; a missing one is
+        let o = a.timeline.as_ref().unwrap().rows[i].step.image.clone().unwrap();
+        assert!(a.thumb_request(&o).is_some());
+        a.thumb_cache.insert(thumb_key(&o, a.thumb_frame()), Arc::new(thumbnails::Thumbnail { w: 1, h: 1, px: vec![0], source_w: 1, source_h: 1 }));
+        assert!(a.thumb_request(&o).is_none());
+        // a result from the transcript has another key than one from disk (the source changed = a new thumbnail)
+        let mut o2 = o.clone();
+        o2.transcript = Some((d.join("rel.jsonl"), 10));
+        assert_ne!(thumb_key(&o, (360, 240)), thumb_key(&o2, (360, 240)));
+        assert_eq!(image_id(&o), image_id(&o2), "the height is recomputed for the same step");
+        // a size from the transcript applies to a step with a transcript even if the result from disk comes later; without it an estimate from disk
+        let frame = a.thumb_frame();
+        a.image_sizes.insert(source_key(&o), (1080, 1920));
+        assert_eq!(a.thumb_height(&o2), 360, "until the transcript is read: an estimate from disk");
+        a.image_sizes.insert(source_key(&o2), (1920, 1080));
+        a.image_sizes.insert(source_key(&o), (1080, 1920));
+        assert_eq!(a.thumb_height(&o2), thumbnails::thumb_dims(1920, 1080, frame.0, frame.1).1 as i32);
+        // an old error (over a minute) is retried
+        a.thumb_errors.insert(thumb_key(&o2, frame), (thumbnails::ThumbError::Missing, now() - THUMB_RETRY_S - 1));
+        assert!(a.thumb_request(&o2).is_some());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Where the right thumb is now and a point on it inside the wider grab area.
+    fn right_thumb(a: &App) -> (i32, i32, i32) {
+        let m = a.right_metrics();
+        let (y, h) = scrollbar::thumb(&m, a.right.offset).expect("the timeline overflows");
+        (a.width - a.dp(10.0), y, h)
+    }
+
+    #[test]
+    fn drag_sequence() {
+        // the mouse down on the thumb, moves, release in the middle keeps auto-follow off, release at the end turns it on
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-drag-{}", std::process::id()));
+        let (mut a, canvas) = app_with_image(&d, 1.0);
+        a.draw_timeline(&canvas, now());
+        assert!(a.follow_end);
+        let max = a.right_metrics().max();
+        assert_eq!(a.right.offset, max);
+        let (x, y, h) = right_thumb(&a);
+        // a press a little left of the drawn bar still grabs it (wider area)
+        assert_eq!(a.mouse_down(x - a.dp(4.0), y + h / 2), MouseDown::Drag);
+        assert_eq!(a.drag.map(|d| d.0), Some(Panel::Right));
+        assert_eq!(a.right.state, BarState::Drag);
+        assert!(!a.follow_end, "dragging switches auto-follow off");
+        // up by 200 px: the offset follows the mouse, a repaint keeps it (no jump to the end while dragging)
+        assert!(a.mouse_move(x, y + h / 2 - 200));
+        let mid = a.right.offset;
+        assert!(mid > 0 && mid < max, "{mid} of {max}");
+        a.draw_timeline(&canvas, now());
+        assert_eq!(a.right.offset, mid, "a repaint during dragging keeps the position");
+        assert!(a.anchor.is_some(), "the anchor follows the drag");
+        // above the track: the start
+        a.mouse_move(x, -500);
+        assert_eq!(a.right.offset, 0);
+        // released in the middle: auto-follow stays off, the bar is under the mouse
+        a.mouse_move(x, y + h / 2 - 200);
+        let (tx, ty, th) = right_thumb(&a);
+        assert!(a.end_capture(tx, ty + th / 2));
+        assert!(a.drag.is_none() && !a.follow_end);
+        assert_eq!(a.right.state, BarState::Hover);
+        // grab again, drag far below the track and release there: back at the end and auto-follow on
+        let (x, y, _) = right_thumb(&a);
+        assert_eq!(a.mouse_down(x, y + 1), MouseDown::Drag);
+        a.mouse_move(x, a.height + 300);
+        assert_eq!(a.right.offset, max);
+        assert!(a.end_capture(a.width / 2, a.height / 2));
+        assert!(a.follow_end, "released at the end: auto-follow on again");
+        assert_eq!(a.right.state, BarState::Rest, "the mouse is not over the bar");
+        // no capture: nothing to end
+        assert!(!a.end_capture(0, 0));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn track_click_wheel_and_keys() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-track-{}", std::process::id()));
+        let (mut a, canvas) = app_with_image(&d, 1.0);
+        a.draw_timeline(&canvas, now());
+        let max = a.right_metrics().max();
+        let page = scrollbar::page(a.right_metrics().viewport, a.dp(KEY_LINE));
+        // a click on the track above the thumb: one page up, the repeat goes on while the thumb is below the mouse
+        let (x, y, _) = right_thumb(&a);
+        let top = a.right_metrics().track_y + 1;
+        assert!(y > top + 10);
+        assert_eq!(a.mouse_down(x, top), MouseDown::Repeat);
+        assert_eq!(a.right.offset, max - page);
+        assert!(!a.follow_end);
+        let mut steps = 0;
+        while a.repeat_step(top) {
+            steps += 1;
+            assert!(steps < 1000);
+        }
+        let (ty, _) = scrollbar::thumb(&a.right_metrics(), a.right.offset).unwrap();
+        assert!(ty <= top, "repeated until the thumb reached the mouse");
+        assert!(a.right.offset < page);
+        assert!(a.end_capture(0, 0));
+        assert!(!a.follow_end);
+        a.key(VK_HOME);
+        // the wheel: fine touchpad deltas add up to whole notches (3 lines of 20 px per 120)
+        for _ in 0..40 {
+            a.wheel(x, -3);
+        }
+        assert_eq!(a.right.offset, 60);
+        a.wheel(x, 120);
+        assert_eq!(a.right.offset, 0);
+        a.wheel(x, 120);
+        assert_eq!(a.right.offset, 0, "not above the start");
+        // keys: down a line, a page, End turns auto-follow on, Home goes to the start
+        assert!(a.key(VK_DOWN));
+        assert_eq!(a.right.offset, a.dp(KEY_LINE));
+        assert!(a.key(VK_NEXT));
+        assert_eq!(a.right.offset, a.dp(KEY_LINE) + page);
+        assert!(a.key(VK_END));
+        assert!(a.follow_end && a.right.offset == max);
+        assert!(a.key(VK_UP));
+        assert!(!a.follow_end && a.right.offset == max - a.dp(KEY_LINE));
+        assert!(a.key(VK_PRIOR));
+        assert_eq!(a.right.offset, max - a.dp(KEY_LINE) - page);
+        assert!(a.key(VK_HOME));
+        assert_eq!(a.right.offset, 0);
+        assert!(!a.key(VK_LEFT));
+        // a wheel down to the very end turns auto-follow on again
+        for _ in 0..1000 {
+            a.wheel(x, -120);
+        }
+        assert!(a.follow_end && a.right.offset == max);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn hover_and_leave() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-hover-{}", std::process::id()));
+        let (mut a, canvas) = app_with_image(&d, 1.5);
+        a.draw_timeline(&canvas, now());
+        let (x, y, h) = right_thumb(&a);
+        assert!(a.mouse_move(x, y + h / 2), "the bar widens under the mouse");
+        assert_eq!(a.right.state, BarState::Hover);
+        assert!(!a.mouse_move(x, y + h / 2), "no repaint without a change");
+        // 16 logical px area at 150 %: 24 physical px from the edge
+        assert!(a.mouse_move(a.width - 25, y + h / 2), "just outside the area: thin again");
+        assert_eq!(a.right.state, BarState::Rest);
+        assert!(a.mouse_move(a.width - 24, y + h / 2));
+        assert!(a.mouse_leave());
+        assert_eq!(a.right.state, BarState::Rest);
+        // the left list without overflow has no thumb and no hit area
+        assert!(a.scrollbar_hit(a.left_width() - 3, 200).is_none());
+        // drawn widths by DPI
+        assert_eq!(scrollbar::bar_width(BarState::Hover, |v| a.dp(v)), 12);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn window_ctrl_f_type_esc() {
+        let mut a = App::new(0, 1.0, &options(None), 0);
+        let sess = |p: &str, title: &str| Session { path: PathBuf::from(p), account: 0, title: title.into(), start: 0, end: 0, agents: Vec::new() };
+        a.sessions = vec![sess("a.jsonl", "Add a dark mode toggle"), sess("b.jsonl", "Fix the exporter")];
+        let visible = |a: &App| a.sessions.iter().filter(|s| search::session_visible(&s.title, &s.path, &a.search.query, &a.search.hits, false)).count();
+        // closed: the keys stay with scrolling, typing does nothing
+        assert!(!a.search_key(0x46, false, false), "F without Ctrl");
+        assert!(!a.search_key(VK_LEFT, false, false) && !a.search_key(VK_ESCAPE, false, false));
+        assert!(!a.search_char('x' as u16));
+        assert!(a.search_key(0x46, true, false), "Ctrl+F");
+        assert!(a.search.open && a.search.query.is_empty());
+        for u in "D\u{e1}rk".encode_utf16() {
+            assert!(a.search_char(u));
+        }
+        assert!(!a.search_char(0x06), "the control character of Ctrl+F is not typed");
+        assert_eq!((a.search.edit.text.as_str(), a.search.query.as_str()), ("D\u{e1}rk", "dark"));
+        assert_eq!(visible(&a), 1);
+        assert_eq!(a.search_status().0, i18n::trf(Key::SearchSessions, &["1"]));
+        // a surrogate pair typed in two WM_CHAR messages, then Backspace removes the whole character
+        assert!(!a.search_char(0xD83D));
+        assert!(a.search_char(0xDE00));
+        assert_eq!(a.search.edit.text, "D\u{e1}rk\u{1f600}");
+        assert!(a.search_key(VK_BACK, false, false));
+        assert!(a.search_key(VK_LEFT, false, false), "arrows belong to the field");
+        assert_eq!(a.search.edit.caret, 3);
+        assert!(a.search_key(VK_ESCAPE, false, false));
+        assert!(!a.search.open && a.search.query.is_empty());
+        assert_eq!(visible(&a), 2, "Esc shows the whole list again");
+        // F3 opens the field again with the last query
+        assert!(a.search_key(VK_F3, false, false));
+        assert!(a.search.open && a.search.query == "dark");
+    }
+
+    #[test]
+    fn search_marks_rows_and_jumps() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-search-rows-{}", std::process::id()));
+        let (mut a, canvas) = app_with_image(&d, 1.0);
+        a.draw(&canvas);
+        assert!(a.follow_end);
+        assert!(a.search_key(0x46, true, false));
+        for u in "step 1".encode_utf16() {
+            a.search_char(u);
+        }
+        a.draw(&canvas);
+        // "step 1", "step 10" to "step 19", "step 100" to "step 119": 31 rows, the first one is current and in view
+        assert_eq!(a.search.rows.len(), 31);
+        assert_eq!(a.search.current, Some(0));
+        assert!(!a.follow_end);
+        let first = a.search.rows[0];
+        let top: i32 = a.row_heights[..first].iter().sum();
+        assert!(a.right.offset <= top, "the first match is visible");
+        assert_eq!(a.search_status().0, i18n::trf(Key::SearchCount, &["1", "31"]));
+        a.search_key(VK_F3, false, true);
+        assert_eq!(a.search.current, Some(30), "Shift+F3 wraps to the last");
+        a.draw(&canvas);
+        let last = a.search.rows[30];
+        let top: i32 = a.row_heights[..last].iter().sum();
+        assert!(a.right.offset <= top && top < a.right.offset + a.right_metrics().viewport);
+        a.search_key(VK_RETURN, false, false);
+        assert_eq!(a.search.current, Some(0), "Enter goes forward");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

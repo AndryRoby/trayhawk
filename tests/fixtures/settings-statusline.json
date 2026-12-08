@@ -1,0 +1,10 @@
+{
+  "model": "sonnet",
+  "statusLine": {
+    "type": "command",
+    "command": "bash ~/.claude/statusline.sh \"$HOME\" 'it''s'",
+    "padding": 2,
+    "refreshInterval": 5
+  },
+  "theme": "dark"
+}

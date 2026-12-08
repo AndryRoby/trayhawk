@@ -1,0 +1,10 @@
+{
+  "cwd": "C:\\work\\demo",
+  "session_id": "def456",
+  "transcript_path": "C:\\Users\\alice\\.claude-billing\\projects\\C--work-demo\\def456.jsonl",
+  "model": { "id": "claude-sonnet-5-5", "display_name": "Sonnet" },
+  "workspace": { "current_dir": "C:\\work\\demo", "project_dir": "C:\\work\\demo", "added_dirs": [] },
+  "version": "2.1.90",
+  "cost": { "total_cost_usd": 1.5, "total_duration_ms": 120000, "total_api_duration_ms": 30000, "total_lines_added": 10, "total_lines_removed": 2 },
+  "context_window": { "total_input_tokens": 40000, "total_output_tokens": 3000, "context_window_size": 200000, "used_percentage": 20, "remaining_percentage": 80 }
+}

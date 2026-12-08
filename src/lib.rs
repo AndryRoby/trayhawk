@@ -1,0 +1,27 @@
+// TrayHawk as a library: settings, accounts, data (read-only access to transcripts), limits, the status line subcommand and the window.
+pub mod accounts;
+pub mod cli;
+pub mod config;
+pub mod config_write;
+pub mod costs;
+pub mod data;
+pub mod demo;
+pub mod draw;
+pub mod ffi;
+pub mod hooks;
+pub mod i18n;
+pub mod json;
+pub mod limits;
+pub mod pricing;
+pub mod resfile;
+pub mod scrollbar;
+pub mod search;
+pub mod settings_model;
+pub mod settings_window;
+pub mod setup;
+pub mod startup;
+pub mod statusline;
+pub mod thumbnails;
+pub mod tray_menu;
+pub mod tray_toggle;
+pub mod window;

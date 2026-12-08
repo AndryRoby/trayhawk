@@ -1,0 +1,11 @@
+{
+  "cwd": "C:\\work\\demo",
+  "session_id": "abc124",
+  "transcript_path": "C:\\Users\\alice\\.claude\\projects\\C--work-demo\\abc124.jsonl",
+  "model": { "id": "claude-haiku-5-5", "display_name": "Haiku" },
+  "version": "2.1.90",
+  "cost": { "total_cost_usd": 0.002 },
+  "rate_limits": {
+    "five_hour": { "used_percentage": 61, "resets_at": 1738440000 }
+  }
+}

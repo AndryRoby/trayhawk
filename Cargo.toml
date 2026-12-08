@@ -1,0 +1,32 @@
+[package]
+name = "trayhawk"
+version = "0.1.0"
+edition = "2021"
+authors = ["ARLing s. r. o."]
+build = "build.rs"
+description = "A small native Windows tray app that shows all your Claude Code sessions and accounts live, step by step."
+license = "MIT"
+publish = false
+
+# No third-party crates: only the standard library and Win32 through our own FFI.
+[dependencies]
+
+[lib]
+name = "trayhawk"
+path = "src/lib.rs"
+
+[[bin]]
+name = "trayhawk"
+path = "src/main.rs"
+
+# The same code as a console exe: PowerShell waits for it and keeps its exit code (statusline, hooks, --version).
+[[bin]]
+name = "trayhawk-cli"
+path = "src/cli_main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

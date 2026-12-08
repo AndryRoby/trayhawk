@@ -1,0 +1,70 @@
+# Privacy
+
+TrayHawk runs on your PC and talks to nobody. This page lists everything it reads and writes.
+
+## No network
+
+TrayHawk has no network code. It makes no request, sends no telemetry and does not check for updates. The only thing
+that leaves the program is a link you click (for example in the documentation), which opens in your default browser.
+It never talks to an Anthropic service and never reads a token: `.credentials.json` is not opened.
+
+## What it reads
+
+- **Session transcripts**, read-only: `<account folder>\projects\**\*.jsonl` under each Claude Code folder it watches
+  (`.claude*` in your profile, `CLAUDE_CONFIG_DIR`, folders you add). This is where the sessions, timelines, tokens and
+  costs come from.
+- **Images** that the transcripts point to, for thumbnails. Images on a network share and images inside a `.secrets`
+  folder are never read.
+- **`.claude.json`** only when you use an `{email}` template in the settings (in `name`, `limits_key` or
+  `default_limits_key`); only the e-mail address is kept from it.
+- **`settings.json`** of an account folder only when you turn the limits and alerts on, undo them or ask for their
+  status.
+- **The Windows light or dark app mode** from the registry, read-only.
+- **`%APPDATA%\TrayHawk\config.json`**, your own settings file (see [docs/config.md](docs/config.md)).
+- **What Claude Code hands to the status line and the hooks** (the usage limits; the hook input, of which only the fields
+  named below are kept).
+
+## What it writes
+
+- **`%LOCALAPPDATA%\TrayHawk\limits`**: one small file per account with the usage limits that the status line command
+  received, and the same values appended to a CSV file when you set that up (see [docs/limits.md](docs/limits.md)).
+- **`%LOCALAPPDATA%\TrayHawk\events`**: one line per hook event with only the session id, the event name, the
+  notification type, the time and, for an event from a sub-agent, its `agent_id` (a short identifier of the sub-agent).
+  No message, prompt, tool input or path is stored. Events TrayHawk does not use are not written. A file above 256 KB
+  is renamed to `.jsonl.1`, replacing an older one.
+- **`%LOCALAPPDATA%\TrayHawk\setup`**: a note of each change made to a `settings.json` so that Undo can reverse it.
+- **Error notes** in `%LOCALAPPDATA%\TrayHawk` (for example `hook-error.txt`) when the status line or a hook fails. A note can contain
+  the path of a file, which may include your Windows user name. Notes stay on your PC.
+- **`%TEMP%\TrayHawk\images`**: when you click a thumbnail whose image exists only inside the transcript, a copy is saved
+  here so that your image viewer can open it. Copies older than 7 days are deleted at the next start.
+- **`%TEMP%\TrayHawk\demo-<number>`**: the made-up data of `--demo`, removed later.
+- **`settings.json` and `settings.json.trayhawk-backup-<time>`** in an account folder, only after you agreed (tray menu
+  or `trayhawk-cli setup --yes`) and only to add or remove TrayHawk's own entries. This is the only place where
+  TrayHawk writes into a Claude Code folder.
+- **`%APPDATA%\TrayHawk\config.json`** (or the file given with `--config`) only when you change something in the
+  settings window. Only the changed setting changes (other fields and their order stay); the file is written again in a uniform format. The previous file is copied to `config.json.bak` next to it first,
+  the new text goes to a temporary file `config.json.tmp-<number>` that is renamed over the old file. A file that is not
+  valid settings is never overwritten. The folder is created only by that first change or when you click "Open config
+  folder" in the tray menu (the "Open config.json" button in the settings window only opens a file that already
+  exists). In `--demo` the settings window saves nothing.
+- **`TrayHawk.lnk`** in your Startup folder (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`) only when you
+  tick "Start with Windows" in the settings window, and deleted when you untick it. It points to `trayhawk.exe --tray`.
+  TrayHawk does not write to the registry.
+
+## Masking
+
+Secret-looking strings (API keys and tokens of well-known shapes, and long unbroken random strings) in prompts, commands
+and file names are replaced by dots before they are shown in the window.
+
+## Thinking
+
+The content of Claude's thinking is never shown. The timeline only shows that a thinking step happened.
+
+## Starting other programs
+
+TrayHawk starts only what you ask for: a clicked link opens in your browser, a clicked thumbnail opens in your image
+viewer, and the status line runs the command you gave with `--then` or `--then-base64`, if any.
+
+## Questions
+
+Open an issue on the project page. To report a security problem, see [SECURITY.md](SECURITY.md).

@@ -1,0 +1,12 @@
+{
+  "session_id": "4f9c2a1e-7b3d-4c8e-9a10-2d5e6f7a8b9c",
+  "transcript_path": "C:\\Users\\demo\\.claude\\projects\\C--work-demo-app\\4f9c2a1e-7b3d-4c8e-9a10-2d5e6f7a8b9c.jsonl",
+  "cwd": "C:\\work\\demo-app",
+  "permission_mode": "default",
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "npm test -- --watch=false",
+    "description": "Run the tests"
+  }
+}

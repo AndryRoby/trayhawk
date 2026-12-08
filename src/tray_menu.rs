@@ -1,0 +1,217 @@
+// The menu of the tray icon (right click): Show, Settings, Enable limits and alerts (one item per account), Open config
+// folder, Quit. Only the item list and the command ids live here (no Win32), so the tests cover them; the window builds
+// the Win32 menu from the list and runs the command.
+use crate::i18n::{t, tf, Key, Lang};
+use crate::setup::Plan;
+use std::path::{Path, PathBuf};
+
+const ID_SHOW: u32 = 1;
+const ID_SETTINGS: u32 = 2;
+const ID_OPEN_CONFIG: u32 = 3;
+const ID_QUIT: u32 = 4;
+/// Account i of the "Enable limits and alerts" submenu has the id TOGGLE_BASE + i.
+const TOGGLE_BASE: u32 = 100;
+const TOGGLE_MAX: u32 = 900;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuCmd {
+    Show,
+    Settings,
+    /// Turn the limits and alerts of account i on (with consent) or off (Undo).
+    Toggle(usize),
+    OpenConfigFolder,
+    Quit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct MenuItem {
+    /// 0 for separators, submenus and grayed notes.
+    pub id: u32,
+    pub text: String,
+    pub checked: bool,
+    pub enabled: bool,
+    pub separator: bool,
+    pub children: Vec<MenuItem>,
+}
+
+impl MenuItem {
+    fn command(id: u32, text: &str) -> MenuItem {
+        MenuItem { id, text: text.into(), enabled: true, ..Default::default() }
+    }
+    fn note(text: &str) -> MenuItem {
+        MenuItem { text: text.into(), ..Default::default() }
+    }
+}
+
+/// An account in the submenu: its name, folder and whether TrayHawk is on in its settings.json.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuAccount {
+    pub name: String,
+    pub dir: PathBuf,
+    /// Some of our entries are there (on or partly on): checked, and a click offers Undo.
+    pub on: bool,
+    /// Only partly on (an entry was removed by hand): the item says so.
+    pub partial: bool,
+}
+
+/// The menu in the current language.
+pub fn build(accounts: &[MenuAccount], cli_found: bool, demo: bool) -> Vec<MenuItem> {
+    build_in(crate::i18n::lang(), accounts, cli_found, demo)
+}
+
+/// The menu in a given language. Without trayhawk-cli.exe next to the exe, and in the demo, the submenu has one grayed note.
+pub fn build_in(lang: Lang, accounts: &[MenuAccount], cli_found: bool, demo: bool) -> Vec<MenuItem> {
+    let children = if demo {
+        vec![MenuItem::note(t(lang, Key::MenuDemo))]
+    } else if !cli_found {
+        vec![MenuItem::note(t(lang, Key::MenuNoCli))]
+    } else if accounts.is_empty() {
+        vec![MenuItem::note(t(lang, Key::MenuNoAccounts))]
+    } else {
+        accounts
+            .iter()
+            .take((TOGGLE_MAX - TOGGLE_BASE) as usize)
+            .enumerate()
+            .map(|(i, a)| {
+                let label = format!("{} ({})", a.name, a.dir.display());
+                let label = if a.partial { tf(lang, Key::MenuPartial, &[&label]) } else { label };
+                MenuItem { checked: a.on || a.partial, ..MenuItem::command(TOGGLE_BASE + i as u32, &label) }
+            })
+            .collect()
+    };
+    vec![
+        MenuItem::command(ID_SHOW, t(lang, Key::MenuShow)),
+        MenuItem::command(ID_SETTINGS, t(lang, Key::MenuSettings)),
+        MenuItem { text: t(lang, Key::MenuEnable).into(), enabled: true, children, ..Default::default() },
+        MenuItem::command(ID_OPEN_CONFIG, t(lang, Key::MenuOpenConfig)),
+        MenuItem { separator: true, ..Default::default() },
+        MenuItem::command(ID_QUIT, t(lang, Key::MenuQuit)),
+    ]
+}
+
+/// The consent question before enabling: the file, the exact list of changes (English, as `trayhawk-cli setup` prints
+/// them), the backup and how to undo.
+pub fn consent_body(lang: Lang, dir: &Path, plan: &Plan) -> String {
+    let changes: Vec<String> = plan.changes.iter().map(|c| format!("- {c}")).collect();
+    let backup = if plan.existed { tf(lang, Key::ConsentBackup, &[&dir.display().to_string()]) } else { String::new() };
+    tf(lang, Key::ConsentBody, &[&plan.settings.display().to_string(), &changes.join("\n"), &backup])
+}
+
+/// The command of a chosen menu id (0 = the menu was closed without a choice).
+pub fn command(id: u32) -> Option<MenuCmd> {
+    match id {
+        ID_SHOW => Some(MenuCmd::Show),
+        ID_SETTINGS => Some(MenuCmd::Settings),
+        ID_OPEN_CONFIG => Some(MenuCmd::OpenConfigFolder),
+        ID_QUIT => Some(MenuCmd::Quit),
+        i if (TOGGLE_BASE..TOGGLE_MAX).contains(&i) => Some(MenuCmd::Toggle((i - TOGGLE_BASE) as usize)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accounts() -> Vec<MenuAccount> {
+        vec![
+            MenuAccount { name: "work".into(), dir: PathBuf::from("C:\\Users\\a\\.claude-work"), on: true, partial: false },
+            MenuAccount { name: "personal".into(), dir: PathBuf::from("C:\\Users\\a\\.claude"), on: false, partial: false },
+        ]
+    }
+
+    #[test]
+    fn partly_on_is_checked_and_named() {
+        let mut a = accounts();
+        a[1].partial = true;
+        let m = build_in(Lang::En, &a, true, false);
+        assert_eq!(m[2].children[1].text, "personal (C:\\Users\\a\\.claude) (partly on)");
+        assert!(m[2].children[1].checked, "a click on a partly on folder offers Undo, so it shows checked");
+        let sk = build_in(Lang::Sk, &a, true, false);
+        assert_eq!(sk[2].children[1].text, "personal (C:\\Users\\a\\.claude) (\u{10d}iasto\u{10d}ne zapnut\u{e9})");
+    }
+
+    #[test]
+    fn items_en_sk_order_and_checks() {
+        let m = build_in(Lang::En, &accounts(), true, false);
+        let texts: Vec<&str> = m.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["Show", "Settings", "Enable limits and alerts", "Open config folder", "", "Quit"]);
+        assert!(m[4].separator && !m.iter().enumerate().any(|(i, x)| i != 4 && x.separator));
+        assert_eq!(m.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 0, 3, 0, 4]);
+        let sub = &m[2].children;
+        assert_eq!(sub.len(), 2);
+        assert_eq!(sub[0].text, "work (C:\\Users\\a\\.claude-work)");
+        assert_eq!((sub[0].id, sub[0].checked, sub[0].enabled), (100, true, true));
+        assert_eq!((sub[1].id, sub[1].checked, sub[1].enabled), (101, false, true));
+        let sk = build_in(Lang::Sk, &accounts(), true, false);
+        let texts: Vec<&str> = sk.iter().map(|i| i.text.as_str()).collect();
+        let keys = [Key::MenuShow, Key::MenuSettings, Key::MenuEnable, Key::MenuOpenConfig];
+        let want: Vec<&str> = keys.iter().map(|k| t(Lang::Sk, *k)).chain(["", t(Lang::Sk, Key::MenuQuit)]).collect();
+        assert_eq!(texts, want);
+        assert_ne!(texts[0], "Show");
+        assert_eq!(sk[2].children[1].text, "personal (C:\\Users\\a\\.claude)");
+    }
+
+    #[test]
+    fn grayed_without_cli_and_in_demo() {
+        for (cli, demo, key) in [(false, false, Key::MenuNoCli), (true, true, Key::MenuDemo), (false, true, Key::MenuDemo)] {
+            let m = build_in(Lang::En, &accounts(), cli, demo);
+            let sub = &m[2].children;
+            assert_eq!(sub.len(), 1);
+            assert_eq!(sub[0].text, t(Lang::En, key));
+            assert!(!sub[0].enabled && sub[0].id == 0 && !sub[0].checked);
+            // the rest of the menu still works
+            assert!(m[0].enabled && m[5].enabled);
+        }
+        let none = build_in(Lang::En, &[], true, false);
+        assert_eq!(none[2].children[0].text, "No account folders found");
+        assert!(!none[2].children[0].enabled);
+    }
+
+    #[test]
+    fn consent_en_sk() {
+        let dir = PathBuf::from("C:\\Users\\a\\.claude-work");
+        let mut plan = Plan {
+            settings: dir.join("settings.json"),
+            existed: true,
+            original: Vec::new(),
+            new_bytes: Vec::new(),
+            changes: vec!["add hooks: Stop".into(), "set statusLine".into()],
+            already_on: false,
+            status_line_before: None,
+            hooks_existed: false,
+            added_events: Vec::new(),
+            status_command: String::new(),
+        };
+        let en = consent_body(Lang::En, &dir, &plan);
+        assert!(en.starts_with("TrayHawk will change C:\\Users\\a\\.claude-work\\settings.json:\n- add hooks: Stop\n- set statusLine\nA backup"), "{en}");
+        assert!(en.ends_with("Change the file now?"));
+        let sk = consent_body(Lang::Sk, &dir, &plan);
+        let backup = tf(Lang::Sk, Key::ConsentBackup, &["C:\\Users\\a\\.claude-work"]);
+        let want = tf(Lang::Sk, Key::ConsentBody, &["C:\\Users\\a\\.claude-work\\settings.json", "- add hooks: Stop\n- set statusLine", &backup]);
+        assert_eq!(sk, want);
+        assert_ne!(sk, en);
+        // a new file has no backup line
+        plan.existed = false;
+        assert!(!consent_body(Lang::En, &dir, &plan).contains("backup"));
+    }
+
+    #[test]
+    fn command_ids() {
+        assert_eq!(command(0), None);
+        assert_eq!(command(1), Some(MenuCmd::Show));
+        assert_eq!(command(2), Some(MenuCmd::Settings));
+        assert_eq!(command(3), Some(MenuCmd::OpenConfigFolder));
+        assert_eq!(command(4), Some(MenuCmd::Quit));
+        assert_eq!(command(5), None);
+        assert_eq!(command(100), Some(MenuCmd::Toggle(0)));
+        assert_eq!(command(101), Some(MenuCmd::Toggle(1)));
+        assert_eq!(command(899), Some(MenuCmd::Toggle(799)));
+        assert_eq!(command(900), None);
+        // every id of a built menu maps back to its command
+        let m = build_in(Lang::En, &accounts(), true, false);
+        for (i, c) in m[2].children.iter().enumerate() {
+            assert_eq!(command(c.id), Some(MenuCmd::Toggle(i)));
+        }
+    }
+}

@@ -1,0 +1,8 @@
+time,account,window,percent,resets_at,source
+2026-11-18T14:22:07+02:00,work,seven_day,61.4,2026-11-21T08:30:00+02:00,log
+2026-11-18T09:05:51+02:00,work,five_hour,27.5,2026-11-18T12:00:00+02:00,log
+1795001200,Personal,seven_day,44.2,1795400000,log
+2026-11-18T14:40:10+02:00,work,seven_day,63.8,2026-11-21T08:30:00+02:00,log
+2026-11-18T14:41:00+02:00,work,seven_day,not-a-number,,log
+2026-11-18T14:42:00+02:00,work,monthly,50,,log
+bad row
