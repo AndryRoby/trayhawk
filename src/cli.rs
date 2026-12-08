@@ -12,7 +12,7 @@ pub enum Exe {
     Console,
 }
 
-/// "trayhawk 0.1.0"
+/// "trayhawk 0.2.0"
 pub fn version_line() -> String {
     format!("trayhawk {}", env!("CARGO_PKG_VERSION"))
 }
@@ -100,7 +100,7 @@ mod tests {
     #[test]
     fn version_and_help_texts() {
         assert_eq!(version_line(), format!("trayhawk {}", env!("CARGO_PKG_VERSION")));
-        assert!(HELP.starts_with("TrayHawk 0.1.0: "));
+        assert!(HELP.starts_with(&format!("TrayHawk {}: ", env!("CARGO_PKG_VERSION"))));
         assert!(HELP.contains("statusline") && HELP.contains("--version"));
     }
 

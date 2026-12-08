@@ -171,6 +171,40 @@ table! {
     SetAddPlaceholder => ("Paste a folder path, for example %USERPROFILE%\\.claude-work", "Vlož cestu k priečinku, napríklad %USERPROFILE%\\.claude-work"),
     SetAdd => ("Add", "Pridať"),
     SetBrowse => ("Browse…", "Vybrať…"),
+    SetResetOrder => ("Reset to automatic", "Vrátiť automatické poradie"),
+    SetOrderAuto => (
+        "Ordered by last activity. Drag ≡ or press Alt+Up or Alt+Down to set your own order.",
+        "Poradie podľa poslednej činnosti. Vlastné nastavíš ťahaním za ≡ alebo Alt+šípkou hore či dole."
+    ),
+    SetOrderManual => ("Your own order. Drag ≡ or press Alt+Up or Alt+Down to change it.", "Vlastné poradie. Zmeníš ho ťahaním za ≡ alebo Alt+šípkou hore či dole."),
+    SetAddAccount => ("Add account…", "Pridať účet…"),
+    MenuOpenClaude => ("Open Claude Code", "Otvoriť Claude Code"),
+    MenuOpenFolder => ("Open folder", "Otvoriť priečinok"),
+    MenuSettingsDots => ("Settings…", "Nastavenia…"),
+    AddTitle => ("Add account", "Pridať účet"),
+    AddPlaceholder => ("Short name, for example work", "Krátke meno, napríklad work"),
+    AddFolder => ("Folder: {}", "Priečinok: {}"),
+    AddLogin => (
+        "In Claude Code type /login and sign in with the other account. TrayHawk never sees your password or token.",
+        "V Claude Code napíš /login a prihlás sa druhým účtom. TrayHawk nikdy neuvidí heslo ani token."
+    ),
+    AddCreate => ("Create and open", "Založiť a otvoriť"),
+    AddCancel => ("Cancel", "Zrušiť"),
+    AddBadName => ("Use 1 to 30 letters, digits or hyphens, not at the start or end.", "Použi 1 až 30 písmen, číslic alebo spojovníkov, nie na začiatku ani na konci."),
+    AddReserved => ("{} is a reserved name, choose another.", "{} je vyhradené meno, vyber iné."),
+    AddExists => ("{} is already in TrayHawk.", "{} už v TrayHawku je."),
+    AddFolderFailed => ("Could not create {}: {}", "Priečinok {} sa nepodarilo založiť: {}"),
+    ClaudeNotFound => (
+        "Claude Code was not found in PATH. Install it (https://code.claude.com/docs/en/setup), restart TrayHawk and try again.",
+        "Claude Code sa v PATH nenašiel. Nainštaluj ho (https://code.claude.com/docs/en/setup), reštartuj TrayHawk a skús znova."
+    ),
+    LaunchFailed => ("The terminal could not be started: {}", "Terminál sa nepodarilo spustiť: {}"),
+    NothingSaved => ("Nothing was saved.", "Nič sa neuložilo."),
+    SetChangedOutside => (
+        "config.json changed outside TrayHawk. The list was read again, nothing was saved.",
+        "Súbor config.json sa zmenil mimo TrayHawku. Zoznam som načítal znova, nič sa neuložilo."
+    ),
+    NoSessionsYet => ("No sessions yet. Open Claude Code and type /login.", "Zatiaľ bez relácie. Otvor Claude Code a napíš /login."),
     SetLanguage => ("Language", "Jazyk"),
     SetAuto => ("Automatic", "Automaticky"),
     SetLangEnglish => ("English", "English"),
@@ -216,11 +250,13 @@ table! {
     SetupFailed => ("Could not change {}:\n{}", "Nepodarilo sa zmeniť {}:\n{}"),
 
     // --- Limits and costs ---
-    Limit5h => ("5h", "5h"),
-    Limit7d => ("7d", "7d"),
-    LimitReset => ("reset {}", "reset {}"),
-    LimitAge => ("{} ago", "pred {}"),
     LimitAfterReset => ("after reset", "po resete"),
+    LimitWeek => ("week", "týždeň"),
+    SettingsTip => ("Settings (Ctrl+,)", "Nastavenia (Ctrl+,)"),
+    LimitFiveHours => ("5 h", "5 h"),
+    LimitResets => ("resets {}", "reset {}"),
+    LimitMeasured => ("measured {} ago", "meranie pred {}"),
+    LimitMeasuredNow => ("measured just now", "meranie práve teraz"),
     LimitsOff => ("Limits off. Turn them on in the tray menu: Enable limits and alerts", "Sledovanie využitia je vypnuté. Zapni ho v ponuke ikony: Zapnúť sledovanie využitia a upozornenia"),
     LimitsWaiting => (
         "No limits reported yet (API key, or before the first reply)",
@@ -228,10 +264,11 @@ table! {
     ),
     ApiBilling => ("API billing", "platí sa z kreditu"),
     ApiEquivalent => ("API-equivalent: {} this month", "ekvivalent API: {} tento mesiac"),
-    BudgetMonth => ("this month {} of {} USD", "tento mesiac {} z {} USD"),
     BudgetPerMonth => ("budget {} USD per month", "rozpočet {} USD na mesiac"),
     NoBudget => ("no budget", "bez rozpočtu"),
-    MonthTotal => ("this month {} USD", "tento mesiac {} USD"),    Usd => ("{} USD", "{} USD"),
+    MonthOfBudget => ("of {} USD this month", "tento mesiac z {} USD"),
+    ThisMonth => ("this month", "tento mesiac"),
+    Usd => ("{} USD", "{} USD"),
     Tokens => ("{} tokens", "{} tok"),
     TokensDetail => (
         "in {} · out {} · cache write {} · cache read {}",
@@ -331,11 +368,11 @@ pub fn weekday_short(lang: Lang, weekday: u16) -> &'static str {
     }
 }
 
-/// Weekday, date and time: English "Fri Dec 5, 19:24", Slovak "pi 5. 12. 19:24".
+/// Weekday, date and time, one form in the whole window: English "Fri 5 Dec 19:24", Slovak "pi 5. 12. 19:24".
 pub fn day_and_time(lang: Lang, c: LocalTime) -> String {
     let wd = weekday_short(lang, c.weekday);
     match lang {
-        Lang::En => format!("{wd} {} {}, {}:{:02}", MONTHS_EN[(c.month.clamp(1, 12) - 1) as usize], c.day, c.h, c.m),
+        Lang::En => format!("{wd} {} {} {}:{:02}", c.day, MONTHS_EN[(c.month.clamp(1, 12) - 1) as usize], c.h, c.m),
         Lang::Sk => format!("{wd} {}. {}. {}:{:02}", c.day, c.month, c.h, c.m),
     }
 }
@@ -350,6 +387,15 @@ pub fn when(lang: Lang, c: LocalTime, today: LocalTime, yesterday: LocalTime) ->
     } else {
         day_and_time(lang, c)
     }
+}
+
+/// Reset of a limit window: the time only for today, otherwise weekday, date and time, English "Thu 10 Dec 12:00",
+/// Slovak "št 10. 12. 12:00".
+pub fn reset_when(lang: Lang, c: LocalTime, today: LocalTime) -> String {
+    if (c.year, c.month, c.day) == (today.year, today.month, today.day) {
+        return format!("{}:{:02}", c.h, c.m);
+    }
+    day_and_time(lang, c)
 }
 
 /// Length of time: "< 1 min", "12 min", "1 h 05 min", "2 d 3 h".
@@ -369,6 +415,28 @@ pub fn duration(lang: Lang, s: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_doc_quotes_the_real_text() {
+        // docs/limits.md quotes what the window shows when limits are off; the two must not drift apart
+        let doc = include_str!("../docs/limits.md");
+        assert!(doc.contains(t(Lang::En, Key::LimitsOff)), "docs/limits.md does not quote Key::LimitsOff");
+    }
+
+    #[test]
+    fn header_words_as_before() {
+        // the account headers read word for word as before TrayHawk (Slovak) and in plain English
+        let sk = |k: Key| t(Lang::Sk, k);
+        assert_eq!((sk(Key::LimitWeek), sk(Key::LimitFiveHours), sk(Key::LimitResets), sk(Key::LimitAfterReset)), ("týždeň", "5 h", "reset {}", "po resete"));
+        assert_eq!((sk(Key::LimitMeasured), sk(Key::LimitMeasuredNow)), ("meranie pred {}", "meranie práve teraz"));
+        assert_eq!((sk(Key::MonthOfBudget), sk(Key::ThisMonth), sk(Key::ApiBilling)), ("tento mesiac z {} USD", "tento mesiac", "platí sa z kreditu"));
+        assert_eq!(tf(Lang::Sk, Key::MonthOfBudget, &["190"]), "tento mesiac z 190 USD");
+        assert_eq!(tf(Lang::En, Key::MonthOfBudget, &["190"]), "of 190 USD this month");
+        assert_eq!(tf(Lang::En, Key::LimitMeasured, &["13 min"]), "measured 13 min ago");
+        assert_eq!(tf(Lang::Sk, Key::LimitMeasured, &["13 min"]), "meranie pred 13 min");
+        assert_eq!((percent(Lang::Sk, 84.8), percent(Lang::En, 84.8)), ("84,8 %".to_string(), "84.8%".to_string()));
+        assert_eq!(sk(Key::SettingsTip), "Nastavenia (Ctrl+,)");
+    }
 
     fn count_marks(s: &str) -> usize {
         s.matches("{}").count()
@@ -457,9 +525,19 @@ mod tests {
     }
 
     #[test]
+    fn day_and_time_one_english_format() {
+        // "last seen" and a reset read the same way in English: "Sat 5 Dec 17:57"
+        let c = at(6, 12, 5, 17, 57);
+        assert_eq!(day_and_time(Lang::En, c), "Sat 5 Dec 17:57");
+        assert_eq!(reset_when(Lang::En, c, at(1, 12, 1, 9, 0)), "Sat 5 Dec 17:57");
+        assert_eq!(day_and_time(Lang::Sk, c), "so 5. 12. 17:57");
+        assert_eq!(reset_when(Lang::Sk, at(4, 12, 10, 12, 0), at(1, 12, 7, 9, 0)), "št 10. 12. 12:00");
+    }
+
+    #[test]
     fn days_and_durations() {
         let c = at(5, 12, 5, 19, 24);
-        assert_eq!(day_and_time(Lang::En, c), "Fri Dec 5, 19:24");
+        assert_eq!(day_and_time(Lang::En, c), "Fri 5 Dec 19:24");
         assert_eq!(day_and_time(Lang::Sk, c), "pi 5. 12. 19:24");
         let (today, yesterday) = (at(1, 12, 8, 10, 0), at(0, 12, 7, 10, 0));
         assert_eq!(when(Lang::En, at(1, 12, 8, 9, 5), today, yesterday), "9:05");

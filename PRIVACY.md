@@ -41,6 +41,9 @@ It never talks to an Anthropic service and never reads a token: `.credentials.js
 - **`settings.json` and `settings.json.trayhawk-backup-<time>`** in an account folder, only after you agreed (tray menu
   or `trayhawk-cli setup --yes`) and only to add or remove TrayHawk's own entries. This is the only place where
   TrayHawk writes into a Claude Code folder.
+- **`%USERPROFILE%\.claude-<name>`**: an empty folder, created only when you use "Add account..." in the settings window
+  and give a name. TrayHawk writes nothing into it; Claude Code does, when you sign in there. A folder TrayHawk created
+  is removed again if starting the terminal fails.
 - **`%APPDATA%\TrayHawk\config.json`** (or the file given with `--config`) only when you change something in the
   settings window. Only the changed setting changes (other fields and their order stay); the file is written again in a uniform format. The previous file is copied to `config.json.bak` next to it first,
   the new text goes to a temporary file `config.json.tmp-<number>` that is renamed over the old file. A file that is not
@@ -63,7 +66,10 @@ The content of Claude's thinking is never shown. The timeline only shows that a 
 ## Starting other programs
 
 TrayHawk starts only what you ask for: a clicked link opens in your browser, a clicked thumbnail opens in your image
-viewer, and the status line runs the command you gave with `--then` or `--then-base64`, if any.
+viewer, and the status line runs the command you gave with `--then` or `--then-base64`, if any. "Add account..." and
+"Open Claude Code" start a terminal (Windows Terminal, otherwise PowerShell) that runs `claude` with `CLAUDE_CONFIG_DIR`
+set to the account's folder. You sign in inside Claude Code; TrayHawk does not see your password or token and never
+opens `.credentials.json`.
 
 ## Questions
 

@@ -474,7 +474,8 @@ pub fn prepare(temp: &Path, pid: u32, now: i64, frame: Option<u32>) -> io::Resul
         write_file(&data.join("limits").join(format!("{}.json", fingerprint(dir))), doc.as_bytes(), base - 60)?;
     }
 
-    let account = |path: &Path, name: &str, order: i64| AccountConfig { name: Some(name.into()), order, ..AccountConfig::new(path.to_path_buf()) };
+    let account =
+        |path: &Path, name: &str, order: i64| AccountConfig { name: Some(name.into()), order, order_set: true, ..AccountConfig::new(path.to_path_buf()) };
     let config = Config {
         accounts: vec![
             account(&work, "work", 1),
@@ -482,6 +483,7 @@ pub fn prepare(temp: &Path, pid: u32, now: i64, frame: Option<u32>) -> io::Resul
             AccountConfig { kind: AccountKind::Api, monthly_budget_usd: Some(50.0), ..account(&api, "API key", 3) },
         ],
         show_costs: true,
+        show_account_cost: true,
         ..Config::default()
     };
     Ok(DemoEnv { root, home, data, config, now, running, steps })

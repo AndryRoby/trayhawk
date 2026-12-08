@@ -1,15 +1,15 @@
 # Performance
 
 TrayHawk is meant to sit in the tray all day, so it has to be cheap when nothing is happening. These are measured
-numbers from version 0.1.0 (the release build that is in the zip), with instructions so you can check them yourself.
+numbers from version 0.2.0 (the release build that is in the zip), with instructions so you can check them yourself.
 
 ## Measured numbers
 
 | | hidden in the tray | window visible |
 | --- | --- | --- |
-| Private memory | 7.0 to 7.3 MB | 7.0 to 7.4 MB |
-| Working set | 22.1 to 22.2 MB | 22.0 to 22.2 MB |
-| CPU, share of one core | 0.05 to 0.13 % | 0.94 to 0.99 % |
+| Private memory | 7.1 to 7.2 MB | 7.2 to 7.3 MB |
+| Working set | 22.1 to 22.2 MB | 22.1 MB |
+| CPU, share of one core | 0.08 to 0.26 % | 0.70 to 0.81 % |
 
 Each cell comes from two separate runs. In each run the app was started with `--demo`, left for 15 seconds with the
 window visible, then measured for 60 seconds (visible); then the window was hidden, left for 15 seconds, and measured for
@@ -24,7 +24,7 @@ that differed only in one demo text gave 7.1 to 7.2 MB, 0.29 to 0.31 % hidden an
 | First timeline load of the selected session | about 3 to 4 ms |
 | One image thumbnail | about 7.5 ms, 285 kB of thumbnail memory |
 
-Executable sizes: `trayhawk.exe` 1.36 MB (1,357,312 bytes), `trayhawk-cli.exe` 0.57 MB (572,416 bytes).
+Executable sizes: `trayhawk.exe` 1.50 MB (1,501,696 bytes), `trayhawk-cli.exe` 0.57 MB (572,416 bytes).
 
 ## What was measured
 

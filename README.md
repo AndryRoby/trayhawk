@@ -14,12 +14,14 @@ A small native Windows tray app that shows all your Claude Code sessions and acc
 | To know when a session waits for you | shows an orange dot for "waiting for approval" and a blue dot for "waiting for your reply", plus one tray balloon per wait (needs the hooks, see below) |
 | The 5-hour and 7-day limits without a token | takes them from the status line that Claude Code already runs; it never reads a token or calls a service |
 | Tokens and cost | adds them up from the transcripts on disk, per session and per month, labeled "API-equivalent" on a subscription |
-| A small native program | two exes (the 1.4 MB window app and a 0.6 MB console helper) written in Rust against the Win32 API, with no runtime, no browser engine and no third-party crates |
+| A small native program | two exes (the 1.5 MB window app and a 0.6 MB console helper) written in Rust against the Win32 API, with no runtime, no browser engine and no third-party crates |
 | No network | makes no network call at all, not even an update check |
 
 ## Features
 
 - Every account and every session in one window, with a running marker for sessions that work right now.
+- Several accounts: add one with a click, sign in once with `/login`, open Claude Code with it from TrayHawk, and drag
+  the accounts into your own order.
 - A live timeline of the selected session: prompt, commands, files read, written and edited, searches, web searches,
   agents and workflows it started, skills it loaded, thinking (shown as a step, never its content) and errors.
 - Agents (sub-agents) of a session with their own steps.
@@ -63,7 +65,10 @@ package yet.
 - Click the tray icon to show the window, click again to hide it.
 - Right-click the tray icon for the menu: Show, Settings, Enable limits and alerts (one entry per account), Open config
   folder, Quit.
-- In the window: Up and Down arrows, PgUp, PgDn, Home and End scroll; F5 reloads; Ctrl+, opens Settings.
+- In the window: Up and Down arrows, PgUp, PgDn, Home and End scroll; F5 reloads; Ctrl+, or the gear on the right of
+  the TrayHawk title opens Settings.
+- Right-click an account header for Open Claude Code, Open folder and Settings (Shift+F10 on the account of the
+  selected session).
 - Search: Ctrl+F opens the search field. The list keeps only sessions whose title or steps match (case and accents do
   not matter) and the timeline highlights matching steps. F3 or Enter jumps to the next match, Shift+F3 or Shift+Enter
   to the previous one (with no match in the selected session, to the next matching session). Esc closes the search and
@@ -124,12 +129,17 @@ like. Setting it up by hand and all the details are in [docs/limits.md](docs/lim
 
 ## Settings
 
-None are needed. "Settings" in the tray menu (or Ctrl+, in the window) opens the settings window:
+None are needed. "Settings" in the tray menu (or the gear on the right of the TrayHawk title, or Ctrl+, in the
+window) opens the settings window:
 
-- **Account folders**: add one by pasting its path (Enter or Add) or with Browse; rename it, mark it Subscription or
-  API (with a monthly budget in USD), turn its started and finished balloons on or off (Watch), enable or undo its
-  limits and alerts (the same consent as in the tray menu, see above), or remove it (×). Removing hides the folder from
-  TrayHawk (`"hidden": true`); adding the same path again shows it again.
+- **Account folders**: create a new account with "Add account..." (see [Multiple accounts](#multiple-accounts)), or add
+  an existing folder by pasting its path (Enter or Add) or with Browse; rename it, mark it Subscription or
+  API (with a monthly budget in USD), turn its started and finished balloons on or off (Watch), open Claude Code with
+  it, enable or undo its limits and alerts (the same consent as in the tray menu, see above), or remove it (×).
+  Removing hides the folder from TrayHawk (`"hidden": true`); adding the same path again shows it again.
+  Drag the grip (three lines) on the left of an account to set your own order, or select an account and press Alt+Up
+  or Alt+Down; Esc cancels a drag. The first move switches to your own order, and "Reset to automatic" returns to the
+  order by last activity (it also removes the `order` values you wrote by hand).
 - **Language**: automatic (your Windows language), English or Slovak.
 - **Appearance**: follow Windows, light or dark.
 - **Notifications**: waiting, started and finished balloons.
@@ -137,24 +147,54 @@ None are needed. "Settings" in the tray menu (or Ctrl+, in the window) opens the
   when you untick it. TrayHawk never uses the registry for this.
 
 Every change is saved at once into `%APPDATA%\TrayHawk\config.json` (or the file given with `--config`) and the main
-window follows within a second. Only the changed setting changes: other fields, unknown fields and their order stay (the file is written again in a
-uniform format), the
-previous file is kept as `config.json.bak`, the new one is written to a temporary file and renamed over the old one, and
-a file that is not valid settings is never overwritten (the window shows the error instead). Every field, including
+window follows within a second. Only the changed setting changes: other fields, unknown fields and their order stay
+(the file is written again in a uniform format), the previous file is kept as `config.json.bak`, the new one is
+written to a temporary file and renamed over the old one, and a file that is not valid settings is never overwritten (the window shows the error instead). Every field, including
 those the window does not show, is described in [docs/config.md](docs/config.md).
+
+<picture>
+  <img alt="The TrayHawk settings window with demo data while an account is being dragged to a new place" src="docs/screenshot-settings.png" width="520">
+</picture>
+
+## Multiple accounts
+
+Claude Code keeps its settings, sessions and login in one configuration folder. To run several accounts side by side, the
+Claude Code documentation points to the `CLAUDE_CONFIG_DIR` environment variable, which sends Claude Code to another
+folder ([the variable in the documentation](https://code.claude.com/docs/en/env-vars)). TrayHawk makes that a click.
+
+- **One folder per account.** Each account lives in its own folder, for example `C:\Users\alice\.claude` for the
+  first one and `C:\Users\alice\.claude-work` for the second. TrayHawk lists every such folder.
+- **Add account...** in Settings asks for a short name (letters, digits and hyphens, 1 to 30). It creates
+  `%USERPROFILE%\.claude-<name>` if it does not exist, adds the account to `config.json` and opens a terminal with Claude
+  Code for that folder.
+- **Sign in once.** In that Claude Code, type `/login` and sign in with the other account. The login stays in that
+  folder, so you do not have to log out and in again to switch. Until the first session, the account shows "No sessions
+  yet".
+- **Open with one click.** "Open Claude Code" on an account in Settings, or in the right-click menu on an account header
+  in the window, starts a terminal with `CLAUDE_CONFIG_DIR` set to that account's folder (the default `.claude` runs
+  without it).
+- **TrayHawk never sees your password or token.** It only starts Claude Code; you sign in inside Claude Code. It does
+  not open `.credentials.json`.
+
+TrayHawk uses Windows Terminal (`wt.exe`) if it is installed, otherwise PowerShell, and looks for `claude` in your PATH.
+If it is not found, TrayHawk shows a short hint and starts nothing; install Claude Code
+([setup](https://code.claude.com/docs/en/setup)), restart TrayHawk and try again. Names and paths are checked before
+anything is created. The folder reaches the terminal only as an environment variable or an escaped literal, never as
+command text. If anything fails, nothing is written to `config.json`.
 
 ## Performance
 
-TrayHawk is meant to sit in the tray all day. Measured on version 0.1.0, the release build that is in the zip (Intel
+TrayHawk is meant to sit in the tray all day. Measured on version 0.2.0, the release build that is in the zip (Intel
 Core i7-10700F, Windows 11, `--demo` data, two runs, each 60 seconds after 15 seconds of settling):
 
 | | hidden in the tray | window visible |
 | --- | --- | --- |
-| Private memory | 7.0 to 7.3 MB | 7.0 to 7.4 MB |
-| CPU, share of one core | 0.05 to 0.13 % | 0.94 to 0.99 % |
+| Private memory | 7.1 to 7.2 MB | 7.2 to 7.3 MB |
+| CPU, share of one core | 0.08 to 0.26 % | 0.70 to 0.81 % |
 
 One round of reading accounts, sessions and the open timeline takes about 0.5 ms, once per second (measured with
-`--benchmark` on a made-up home folder with 24 sessions). `trayhawk.exe` is 1.36 MB and `trayhawk-cli.exe` 0.57 MB.
+`--benchmark` on a made-up home folder with 24 sessions). `trayhawk.exe` is 1.50 MB (1,501,696 bytes) and
+`trayhawk-cli.exe` 0.57 MB.
 These are numbers for a light setup, not a promise. [docs/performance.md](docs/performance.md) shows how they were
 measured and how to check them on your machine, including `trayhawk.exe --benchmark`.
 
@@ -210,7 +250,8 @@ it. Neither waits for the window.
 **How do I remove it all?** Undo for each account (tray menu or `trayhawk-cli undo`), then delete the program folder,
 `%LOCALAPPDATA%\TrayHawk`, `%APPDATA%\TrayHawk` and `%TEMP%\TrayHawk`, and your startup shortcut if you made one.
 
-**More than one account?** Yes, that is the point. Every `.claude*` folder is found and you can add more.
+**More than one account?** Yes, that is the point. Every `.claude*` folder is found, you can add more with "Add account..."
+and put them in your own order. See [Multiple accounts](#multiple-accounts).
 
 **Slovak?** Yes. The window follows your Windows language, or set `language` in the settings.
 

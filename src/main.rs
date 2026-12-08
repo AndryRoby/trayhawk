@@ -246,6 +246,21 @@ fn main() {
         search: if test { value(&args, "--snapshot-search") } else { None },
         // hidden: only with --snapshot (the snapshot shows the settings window)
         settings: test && args.iter().any(|a| a == "--snapshot-settings"),
+        // hidden: only with --snapshot (the settings button under the mouse, with its tooltip)
+        settings_hover: test && args.iter().any(|a| a == "--snapshot-settings-hover"),
+        // hidden: only with --snapshot (the settings window with a card dragged: "2,0" lifts the third card over the top)
+        settings_drag: if test {
+            value(&args, "--snapshot-settings-drag").and_then(|v| {
+                let (a, b) = v.split_once(',')?;
+                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+            })
+        } else {
+            None
+        },
+        // hidden: only with --snapshot (the settings window with the Add account panel open and this name typed)
+        add_account: if test { value(&args, "--snapshot-add-account") } else { None },
+        // hidden: only with --snapshot (the menu on the first account header, open)
+        header_menu: test && args.iter().any(|a| a == "--snapshot-header-menu"),
     };
     if !test && demo_env.is_none() {
         // copies of opened images older than a week are deleted from %TEMP%\TrayHawk\images

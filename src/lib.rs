@@ -11,6 +11,7 @@ pub mod ffi;
 pub mod hooks;
 pub mod i18n;
 pub mod json;
+pub mod launch;
 pub mod limits;
 pub mod pricing;
 pub mod resfile;

@@ -26,10 +26,14 @@ pub struct Account {
     pub watch: bool,
     pub auto_select: bool,
     pub order: i64,
+    /// `order` is written in config.json (in the manual order an account without it goes last).
+    pub order_set: bool,
     /// Key of the account in the limits CSV.
     pub limits_key: String,
     /// Usage limits (crate::limits::assign_limits); always empty for API accounts.
     pub limits: Limits,
+    /// In config.json but without a `projects` folder yet (just added, not signed in): shown at once as "No sessions yet".
+    pub is_new: bool,
 }
 
 impl Account {
@@ -47,8 +51,10 @@ impl Account {
             watch: true,
             auto_select: true,
             order: 0,
+            order_set: false,
             limits_key: name.into(),
             limits: Limits::default(),
+            is_new: false,
         }
     }
     pub fn is_api(&self) -> bool {
@@ -211,6 +217,8 @@ pub fn find_accounts_with(home: Option<&Path>, env_config_dir: Option<&Path>, cf
         if ac.hidden {
             continue;
         }
+        let in_config = cfg.accounts.iter().any(|a| normalize_dir(&a.path) == key);
+        let dir_has_projects = dir.join("projects").is_dir();
         let folder = folder_name(&dir);
         let name_t = ac.name.as_deref().unwrap_or(&cfg.default_name);
         let key_t = ac.limits_key.as_deref().unwrap_or(&cfg.default_limits_key);
@@ -232,8 +240,10 @@ pub fn find_accounts_with(home: Option<&Path>, env_config_dir: Option<&Path>, cf
             watch: ac.watch,
             auto_select: ac.auto_select,
             order: ac.order,
+            order_set: ac.order_set,
             limits_key,
             limits: Limits::default(),
+            is_new: !dir_has_projects && in_config,
         });
     }
     // 7. by order; the window sorts equal orders by the newest activity after the scan
@@ -241,9 +251,72 @@ pub fn find_accounts_with(home: Option<&Path>, env_config_dir: Option<&Path>, cf
     out
 }
 
-/// Display order of account indexes: ascending order, then the newest activity first.
-pub fn display_order(accounts: &[Account], last_activity: &[Option<i64>], indexes: &mut [usize]) {
-    indexes.sort_by_key(|&i| (accounts[i].order, std::cmp::Reverse(last_activity.get(i).copied().flatten().unwrap_or(0))));
+/// Display order of account indexes. Automatic: ascending order, then the newest activity first. Manual
+/// (account_order "manual"): ascending order only, the activity is ignored; an account without `order` goes last.
+pub fn display_order(accounts: &[Account], last_activity: &[Option<i64>], indexes: &mut [usize], manual: bool) {
+    if manual {
+        indexes.sort_by_key(|&i| (if accounts[i].order_set { accounts[i].order } else { i64::MAX }, i));
+    } else {
+        indexes.sort_by_key(|&i| (accounts[i].order, std::cmp::Reverse(last_activity.get(i).copied().flatten().unwrap_or(0))));
+    }
+}
+
+/// Why a short account name (Add account…) was refused.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NameError {
+    /// Not 1 to 30 letters, digits or hyphens, or a hyphen at the start or the end.
+    Bad,
+    /// A name Windows reserves for devices (CON, NUL, COM1…) or "default" (the name of the main .claude folder).
+    Reserved(String),
+}
+
+/// Longest short account name.
+pub const ACCOUNT_NAME_MAX: usize = 30;
+
+/// Checks a short account name before anything else is done with it: trimmed, 1 to 30 ASCII letters, digits or
+/// hyphens, no hyphen at the start or the end, not a reserved name. Only such a name ever goes into a folder name.
+pub fn validate_account_name(s: &str) -> Result<String, NameError> {
+    let s = s.trim();
+    let ok =
+        !s.is_empty() && s.len() <= ACCOUNT_NAME_MAX && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !s.starts_with('-') && !s.ends_with('-');
+    if !ok {
+        return Err(NameError::Bad);
+    }
+    let up = s.to_ascii_uppercase();
+    let device = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((up.starts_with("COM") || up.starts_with("LPT")) && up.len() == 4 && up.as_bytes()[3].is_ascii_digit() && up.as_bytes()[3] != b'0');
+    if device || up == DEFAULT_ACCOUNT_NAME.to_ascii_uppercase() {
+        return Err(NameError::Reserved(s.to_string()));
+    }
+    Ok(s.to_string())
+}
+
+/// The folder of a new account: home\.claude-<name> (the name already checked by validate_account_name).
+pub fn new_account_dir(home: &Path, name: &str) -> PathBuf {
+    home.join(format!(".claude-{name}"))
+}
+
+/// Creates home\.claude-<name> when it does not exist. Returns the folder and whether it was created now (an existing
+/// folder is fine; a file with that name is an error). Nothing inside the folder is read or written.
+pub fn create_account_dir(home: &Path, name: &str) -> Result<(PathBuf, bool), String> {
+    let name = validate_account_name(name).map_err(|_| "bad name".to_string())?;
+    let dir = new_account_dir(home, &name);
+    #[cfg(test)]
+    {
+        let root = std::env::temp_dir().join("trayhawk");
+        assert!(dir.starts_with(&root), "tests write only under {}: {}", root.display(), dir.display());
+    }
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => Ok((dir, false)),
+        Ok(_) => Err(format!("{} exists and is not a folder", dir.display())),
+        Err(_) => {
+            if !home.is_dir() {
+                return Err(format!("{} is not a folder", home.display()));
+            }
+            std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+            Ok((dir, true))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -430,8 +503,68 @@ mod tests {
         let mut idx = vec![0, 1, 2];
         let mut accounts = v.clone();
         accounts[0].order = 0;
-        display_order(&accounts, &[Some(10), Some(50), Some(99)], &mut idx);
+        display_order(&accounts, &[Some(10), Some(50), Some(99)], &mut idx, false);
         assert_eq!(idx, vec![1, 0, 2]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn display_order_manual_ignores_activity_unset_last() {
+        let mut accounts: Vec<Account> = ["a", "b", "c", "d"].iter().map(|n| Account::sample(&format!("C:\\{n}"), n)).collect();
+        for (a, o) in accounts.iter_mut().zip([Some(20), None, Some(10), Some(10)]) {
+            a.order = o.unwrap_or(0);
+            a.order_set = o.is_some();
+        }
+        let activity = [Some(1), Some(999), Some(5), Some(500)];
+        let mut idx = vec![0, 1, 2, 3];
+        display_order(&accounts, &activity, &mut idx, true);
+        // by order only (equal orders keep their place), the new folder without order last, activity ignored
+        assert_eq!(idx, vec![2, 3, 0, 1]);
+        // the automatic order: b (order 0) first, then by order with the newer activity first
+        let mut idx = vec![0, 1, 2, 3];
+        display_order(&accounts, &activity, &mut idx, false);
+        assert_eq!(idx, vec![1, 3, 2, 0]);
+    }
+
+    #[test]
+    fn account_name_rules() {
+        let thirty = "a".repeat(30);
+        for ok in ["work", "a", "w-1", " work ", thirty.as_str(), "Work2"] {
+            assert_eq!(validate_account_name(ok), Ok(ok.trim().to_string()), "{ok}");
+        }
+        let long = "a".repeat(31);
+        for bad in ["", "   ", long.as_str(), "-x", "x-", "a b", "\u{fc}", "a/b", "..", "a\\b", "a.b", "a_b", "a;b", "a'b", "a\"b", "j\u{e1}n"] {
+            assert_eq!(validate_account_name(bad), Err(NameError::Bad), "{bad}");
+        }
+        for r in ["con", "LPT1", "Default", "nul", "com9", "Aux"] {
+            assert!(matches!(validate_account_name(r), Err(NameError::Reserved(_))), "{r}");
+        }
+        // COM0 and COM10 are not devices
+        assert!(validate_account_name("com0").is_ok() && validate_account_name("com10").is_ok());
+        assert_eq!(new_account_dir(Path::new("C:\\Users\\J\u{e1}n"), "work"), PathBuf::from("C:\\Users\\J\u{e1}n\\.claude-work"));
+    }
+
+    #[test]
+    fn create_account_dir_and_new_account_without_projects() {
+        let root = std::env::temp_dir().join("trayhawk").join(format!("acc-new-{}", std::process::id()));
+        let home = root.join("sonda \u{10d} 1");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&home).unwrap();
+        let (d, created) = create_account_dir(&home, "work").unwrap();
+        assert!(created && d.is_dir() && d.ends_with(".claude-work"));
+        assert_eq!(create_account_dir(&home, "work").unwrap(), (d.clone(), false));
+        std::fs::write(home.join(".claude-file"), b"x").unwrap();
+        assert!(create_account_dir(&home, "file").is_err());
+        assert!(create_account_dir(&home, "-bad").is_err());
+        assert!(!home.join(".claude--bad").exists());
+        // a folder in config.json without projects is found at once and marked new ("No sessions yet")
+        let mut cfg = Config::default();
+        cfg.accounts.push(AccountConfig::new(d.clone()));
+        let found = find_accounts_with(None, None, &cfg, &mut |_| None);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].is_new);
+        std::fs::create_dir(d.join("projects")).unwrap();
+        assert!(!find_accounts_with(None, None, &cfg, &mut |_| None)[0].is_new);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

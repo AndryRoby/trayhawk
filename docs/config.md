@@ -42,6 +42,8 @@ or point to a limits CSV file.
   "title_pattern": null,
   "limits_csv": null,
   "show_costs": true,
+  "show_account_cost": true,
+  "account_order": "auto",
   "notifications": { "waiting": true, "started": true, "finished": true }
 }
 ```
@@ -57,6 +59,8 @@ or point to a limits CSV file.
 | `title_pattern` | text or `null` | `null` | How a session gets its title, see below. |
 | `limits_csv` | path or object or `null` | `null` | A CSV file with usage limits, see [limits.md](limits.md). |
 | `show_costs` | `true` or `false` | `true` | `false` shows no tokens and no prices and does not read the month of transcripts for them. |
+| `show_account_cost` | `true` or `false` | `true` | `false` hides the line "API-equivalent: … this month" under a subscription account, so its header shows only the limits. Tokens and prices of sessions and the monthly sum of API accounts stay (they follow `show_costs`). |
+| `account_order` | `"auto"` or `"manual"` | `"auto"` | How the accounts are ordered, see [Order of accounts](#order-of-accounts). Dragging an account in the settings sets `"manual"`. |
 | `notifications` | object | all `true` | Tray balloons: `waiting` (a session waits for approval or for your reply; needs the hooks from [limits.md](limits.md)), `started` (a new session on a watched account), `finished` (a session on a watched account ended). A missing field is `true`. |
 
 ### One account (`accounts[]`)
@@ -66,10 +70,11 @@ or point to a limits CSV file.
 | `path` | path | required | The Claude Code folder (the one you would give to `CLAUDE_CONFIG_DIR`). |
 | `name` | text or `null` | `null` | Name template. `null` uses `default_name`. |
 | `kind` | `"subscription"` or `"api"` | `"subscription"` | `api` marks an account that pays per token: it shows the label "API billing" and a bar against the monthly budget, is never collapsed, and has no usage limits. A subscription shows its limits and the label "API-equivalent" next to the price. |
-| `monthly_budget_usd` | number or `null` | `null` | Monthly budget in USD. The budget bar is drawn only when this is above 0. |
+| `monthly_budget_usd` | number or `null` | `null` | Monthly budget in USD. The budget bar is drawn only when this is above 0 and this month's sum is known (`show_costs` on); 0 or below counts as no budget. |
 | `watch` | `true` or `false` | `true` | `false` shows no balloon when a session of this account starts or finishes. |
 | `auto_select` | `true` or `false` | `true` | `false` keeps the window from selecting a new session of this account by itself. |
-| `order` | whole number | `0` | Accounts are sorted by this number, lowest first; with the same number the one with newer activity comes first. |
+| `order` | whole number | `0` | Accounts are sorted by this number, lowest first. With `account_order` `"auto"` the one with newer activity comes first on the same number; with `"manual"` an account without `order` goes last. Dragging in the settings writes it for you. |
+| `auto_order` | whole number | none | Written by TrayHawk: your own `order` from before the first drag. Reset to automatic puts it back into `order` and removes it. It does not change the order by itself. |
 | `hidden` | `true` or `false` | `false` | The account is not shown and not scanned. |
 | `limits_key` | text or `null` | `null` | Key template for the limits CSV file. `null` uses `default_limits_key`. |
 
@@ -90,6 +95,27 @@ or point to a limits CSV file.
 
 The same folder written in two ways is shown once. Accounts that are signed in with the same e-mail share their usage
 limits.
+
+## Order of accounts
+
+Accounts with a session in the last 7 days (and every API account) are on top; the others are collapsed at the
+bottom. Within these two groups:
+
+- **Automatic** (`"account_order": "auto"`, the default): by `order`, then the account with newer activity first.
+- **Your own** (`"account_order": "manual"`): by `order` only, activity does not move anything. A folder without
+  `order` (for example one found later) goes last.
+
+In the settings, every account has a handle (≡) on its left. Drag it up or down: the other cards move aside and leave
+an empty place where the account lands, Esc cancels. Without a mouse, click a card (or select one with Up and Down) and press Alt+Up or
+Alt+Down. The first move saves your own order at once: every account in the settings gets `order` 10, 20, 30… in the
+order you see, and `"account_order": "manual"` is written (with the backup `config.json.bak`, as every change). The
+main window takes it within a second. Hidden accounts keep what they had. Before that first move writes the new
+numbers, an `order` you wrote by hand (for example `"order": 100` to keep an account last) is copied to `auto_order`
+of the same account; later moves do not change `auto_order`.
+
+**Reset to automatic** (shown next to Add account… only with your own order) removes `account_order`, gives every
+account back the `order` kept in `auto_order` (an account without it loses `order`) and removes `auto_order`. Your
+hand-written numbers from before the first move apply again, then the order by last activity.
 
 ## `title_pattern`
 

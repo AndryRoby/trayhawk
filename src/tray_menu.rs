@@ -13,6 +13,43 @@ const ID_QUIT: u32 = 4;
 const TOGGLE_BASE: u32 = 100;
 const TOGGLE_MAX: u32 = 900;
 
+/// Ids of the menu on an account header in the main window (right click or Shift+F10).
+pub const HDR_OPEN_CLAUDE: u32 = 10;
+pub const HDR_OPEN_FOLDER: u32 = 11;
+pub const HDR_SETTINGS: u32 = 12;
+
+/// A command of the account header menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderCmd {
+    OpenClaude,
+    OpenFolder,
+    Settings,
+}
+
+/// The account header menu: Open Claude Code, Open folder, Settings…. In the demo the first two are grayed (the
+/// made-up folders are not real accounts).
+pub fn header_menu_in(lang: Lang, demo: bool) -> Vec<MenuItem> {
+    let mut v = vec![MenuItem::command(HDR_OPEN_CLAUDE, t(lang, Key::MenuOpenClaude)), MenuItem::command(HDR_OPEN_FOLDER, t(lang, Key::MenuOpenFolder))];
+    if demo {
+        for it in &mut v {
+            it.enabled = false;
+        }
+    }
+    v.push(MenuItem { separator: true, ..Default::default() });
+    v.push(MenuItem::command(HDR_SETTINGS, t(lang, Key::MenuSettingsDots)));
+    v
+}
+
+/// The command of an account header menu id.
+pub fn header_command(id: u32) -> Option<HeaderCmd> {
+    match id {
+        HDR_OPEN_CLAUDE => Some(HeaderCmd::OpenClaude),
+        HDR_OPEN_FOLDER => Some(HeaderCmd::OpenFolder),
+        HDR_SETTINGS => Some(HeaderCmd::Settings),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuCmd {
     Show,
@@ -213,5 +250,24 @@ mod tests {
         for (i, c) in m[2].children.iter().enumerate() {
             assert_eq!(command(c.id), Some(MenuCmd::Toggle(i)));
         }
+    }
+
+    #[test]
+    fn header_menu_items_en_sk_ids_demo() {
+        let texts = |v: &[MenuItem]| v.iter().map(|i| i.text.clone()).collect::<Vec<_>>();
+        let en = header_menu_in(Lang::En, false);
+        assert_eq!(texts(&en), vec!["Open Claude Code", "Open folder", "", "Settings…"]);
+        assert!(en.iter().filter(|i| !i.separator).all(|i| i.enabled));
+        assert_eq!(en.iter().map(|i| i.id).collect::<Vec<_>>(), vec![HDR_OPEN_CLAUDE, HDR_OPEN_FOLDER, 0, HDR_SETTINGS]);
+        let sk = header_menu_in(Lang::Sk, false);
+        assert_eq!(texts(&sk), vec!["Otvori\u{165} Claude Code", "Otvori\u{165} prie\u{10d}inok", "", "Nastavenia\u{2026}"]);
+        let demo = header_menu_in(Lang::En, true);
+        assert!(!demo[0].enabled && !demo[1].enabled && demo[3].enabled);
+        assert_eq!(header_command(HDR_OPEN_CLAUDE), Some(HeaderCmd::OpenClaude));
+        assert_eq!(header_command(HDR_OPEN_FOLDER), Some(HeaderCmd::OpenFolder));
+        assert_eq!(header_command(HDR_SETTINGS), Some(HeaderCmd::Settings));
+        assert_eq!(header_command(0), None);
+        // the ids never meet the tray menu ones
+        assert!(command(HDR_OPEN_CLAUDE).is_none() && command(HDR_SETTINGS).is_none());
     }
 }

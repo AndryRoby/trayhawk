@@ -2,14 +2,14 @@
 
 TrayHawk can show the usage limits of your Claude subscription (Pro, Max and Ultra plans) next to each account:
 
-- the **7-day** share on the right of the account name and as the upper bar;
-- the **5-hour** share as the lower, thinner bar;
-- when each window resets and how old the value is (a value older than 6 hours is drawn faint);
+- the **7-day** share on the right of the account name and as the bar under it;
+- a line "week · resets Thu 10 Dec 12:00 · measured 13 min ago" (a value older than 6 hours is drawn faint);
+- when the **5-hour** window is known, a second line "5 h · 23.5% · resets 22:15";
 - a window whose reset time has passed says "after reset" instead of an old share.
 
 TrayHawk never reads credentials or tokens and never calls any server. It only learns your limits from what Claude Code
 already hands to its own status line, or from a CSV file you keep yourself. Without either, the account shows
-"Limits off. Set up the status line: docs/limits.md". API key accounts (`"kind": "api"` in `config.json`) have no usage
+"Limits off. Turn them on in the tray menu: Enable limits and alerts". API key accounts (`"kind": "api"` in `config.json`) have no usage
 limit and show their monthly budget instead.
 
 ## Option 1: the status line (recommended)

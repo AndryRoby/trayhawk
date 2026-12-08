@@ -439,6 +439,8 @@ pub mod icons {
     pub const ERROR: char = '\u{E783}';
     pub const PROMPT: char = '\u{E8C3}';
     pub const EYE: char = '\u{E890}';
+    /// Gear of the settings button (the same code point in Segoe Fluent Icons and Segoe MDL2 Assets).
+    pub const SETTINGS: char = '\u{E713}';
     pub const EXPAND: char = char_from(0xE70D);
     pub const COLLAPSE: char = char_from(0xE70E);
     const fn char_from(k: u32) -> char {
@@ -933,8 +935,9 @@ impl Scanner {
                     ag.refresh(&path, m, t);
                     let agents = ag.files.clone();
                     let end = ag.end.max(m);
-                    last_activity[ui] = Some(last_activity[ui].unwrap_or(0).max(end));
                     if t - end > SESSION_DAYS * 86400 {
+                        // older than the list: still keeps the account among the active ones (its header is not read)
+                        last_activity[ui] = Some(last_activity[ui].unwrap_or(0).max(end));
                         continue;
                     }
                     let len = s.metadata().map(|m| m.len()).unwrap_or(0);
@@ -945,8 +948,14 @@ impl Scanner {
                         *h = (n, z, len, t);
                     }
                     // no human message (only a local command, for example a limit check via /usage) and not running: not real work
-                    if h.0.is_none() && !running_at(end, t) {
-                        continue;
+                    // (it never moves the account up, not even while it runs: a periodic /usage check is no activity;
+                    // a running one stays in the session list)
+                    if h.0.is_none() {
+                        if !running_at(end, t) {
+                            continue;
+                        }
+                    } else {
+                        last_activity[ui] = Some(last_activity[ui].unwrap_or(0).max(end));
                     }
                     let start = h.1.unwrap_or(m).min(end);
                     let title = h.0.clone().unwrap_or_else(|| no_prompt().into());
@@ -1221,6 +1230,43 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join("trayhawk").join(format!("test-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn last_activity_counts_real_sessions_only() {
+        // account A: a real session an hour ago; account B: an older real session and a newer limit check (/usage, no
+        // human message). B's check must not move it above A, the way the list looked before.
+        let root = temp_dir("last-activity");
+        let _ = std::fs::remove_dir_all(&root);
+        let now = std::time::SystemTime::now();
+        let secs = |x: std::time::SystemTime| x.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let write = |dir: &Path, name: &str, text: &str, age_s: u64| {
+            std::fs::create_dir_all(dir).unwrap();
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(now - std::time::Duration::from_secs(age_s)).unwrap();
+        };
+        let user = r#"{"type":"user","timestamp":"2026-12-07T18:24:32.909Z","message":{"role":"user","content":"Build the report"}}"#;
+        let check = r#"{"type":"system","subtype":"local_command","timestamp":"2026-12-07T18:24:32.909Z","content":"/usage"}"#;
+        // the same check as a user line with only the command, changed 10 s ago (still "running")
+        let running_check =
+            r#"{"type":"user","timestamp":"2026-12-07T18:24:32.909Z","message":{"role":"user","content":"<command-name>/usage</command-name>"}}"#;
+        let (a, b) = (root.join("a"), root.join("b"));
+        write(&a.join("projects").join("p"), "s1.jsonl", user, 3600);
+        write(&b.join("projects").join("p"), "s2.jsonl", user, 7200);
+        write(&b.join("projects").join("p"), "s3.jsonl", check, 600);
+        write(&b.join("projects").join("p"), "s4.jsonl", running_check, 10);
+        let accounts = vec![Account::sample(a.to_str().unwrap(), "a"), Account::sample(b.to_str().unwrap(), "b")];
+        let t = secs(now);
+        let (sessions, last) = Scanner::default().sessions(&accounts, t);
+        assert_eq!(sessions.len(), 3, "the finished limit check is not listed, the running one is");
+        assert!(sessions.iter().any(|s| s.path.ends_with("s4.jsonl")));
+        assert_eq!(last, vec![Some(t - 3600), Some(t - 7200)]);
+        let mut order = vec![0, 1];
+        crate::accounts::display_order(&accounts, &last, &mut order, false);
+        assert_eq!(order, vec![0, 1]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -30,6 +30,11 @@ const APP_NAME: &str = "TrayHawk";
 const TIMER_TICK: usize = 1;
 const TIMER_SNAPSHOT: usize = 2;
 const TIMER_SCROLL_REPEAT: usize = 3;
+const TIMER_TIP: usize = 4;
+/// Test snapshot of the account header menu: fires inside the menu's own message loop.
+const TIMER_MENU_SHOT: usize = 5;
+/// Delay before the tooltip of the settings button appears (as Windows tooltips).
+const TIP_DELAY_MS: u32 = 500;
 const WM_TRAY: u32 = WM_APP + 1;
 /// A worker thread finished a thumbnail.
 const WM_THUMBNAIL: u32 = WM_APP + 2;
@@ -107,6 +112,8 @@ enum Hit {
     Expand(String),
     /// A link opened in the default browser.
     Link(String),
+    /// The header of account i (right click or Shift+F10: Open Claude Code, Open folder, Settings…).
+    Header(usize),
 }
 
 /// How many sessions of an account are shown without expanding.
@@ -140,6 +147,14 @@ pub struct Options {
     pub search: Option<String>,
     /// Test snapshot only: open the settings window and take the snapshot of it.
     pub settings: bool,
+    /// Test snapshot only: the settings button under the mouse, with its tooltip.
+    pub settings_hover: bool,
+    /// Test snapshot only: the settings window with card `from` dragged over `slot` (--snapshot-settings-drag from,slot).
+    pub settings_drag: Option<(usize, usize)>,
+    /// Test snapshot only: the settings window with the Add account panel open and this name typed.
+    pub add_account: Option<String>,
+    /// Test snapshot only: the menu on the first account header, open.
+    pub header_menu: bool,
 }
 
 /// The class of the interactive demo: it never meets a running TrayHawk.
@@ -239,6 +254,13 @@ struct App {
     wheel_lines: i32,
     /// TrackMouseEvent asked for WM_MOUSELEAVE.
     tracking_mouse: bool,
+    /// The settings button in the left header is under the mouse; its tooltip shows after TIP_DELAY_MS.
+    settings_hover: bool,
+    settings_tip: bool,
+    /// Test snapshot: the hover and the tooltip stay on (--snapshot-settings-hover).
+    snapshot_settings_hover: bool,
+    /// Test snapshot: the menu on the first account header instead of the window alone (--snapshot-header-menu).
+    snapshot_header_menu: bool,
     /// Test snapshot: scrollbar look and scroll position in percent of the maximum (--snapshot-scrollbar, --snapshot-scroll).
     snapshot_bar: Option<BarState>,
     snapshot_scroll: Option<i32>,
@@ -438,6 +460,10 @@ impl App {
             focus_panel: Panel::Right,
             wheel_lines: if hwnd == 0 { 3 } else { wheel_scroll_lines() },
             tracking_mouse: false,
+            settings_hover: v.settings_hover,
+            settings_tip: v.settings_hover,
+            snapshot_settings_hover: v.settings_hover,
+            snapshot_header_menu: false,
             snapshot_bar: v.scrollbar,
             snapshot_scroll: v.scroll.map(|p| p.clamp(0, 100)),
             canvas: None,
@@ -995,15 +1021,41 @@ impl App {
         }
     }
 
+    /// Indexes of the accounts as drawn: active ones (a session within 7 days) on top, idle ones collapsed at the
+    /// bottom. API accounts are never collapsed: their budget must be visible even without a run in 7 days.
+    /// Automatic order: by the order setting, then by last activity. Manual order (dragged in the settings): by the
+    /// order setting only, the idle ones too.
+    pub(crate) fn display_indexes(&self, t: i64) -> (Vec<usize>, Vec<usize>) {
+        let manual = self.config.account_order == crate::config::AccountOrder::Manual;
+        let mut active: Vec<usize> = (0..self.accounts.len())
+            .filter(|&i| {
+                self.accounts[i].is_api()
+                    || self.accounts[i].is_new
+                    || self.last_activity.get(i).copied().flatten().is_some_and(|p| t - p <= ACTIVE_DAYS * 86400)
+            })
+            .collect();
+        display_order(&self.accounts, &self.last_activity, &mut active, manual);
+        let mut inactive: Vec<usize> = (0..self.accounts.len()).filter(|i| !active.contains(i)).collect();
+        if manual {
+            display_order(&self.accounts, &self.last_activity, &mut inactive, true);
+        }
+        (active, inactive)
+    }
+
     fn compute_signature(&self, t: i64) -> u64 {
         let mut h = DefaultHasher::new();
         (t / 60).hash(&mut h);
         self.config_error.hash(&mut h);
         (i18n::lang() == Lang::Sk).hash(&mut h);
+        // switches that change what is drawn: a change in config.json shows within a second
+        self.config.show_costs.hash(&mut h);
+        self.config.show_account_cost.hash(&mut h);
+        (self.config.account_order == crate::config::AccountOrder::Manual).hash(&mut h);
         for u in &self.accounts {
             u.id.hash(&mut h);
             u.name.hash(&mut h);
             u.order.hash(&mut h);
+            u.order_set.hash(&mut h);
             u.is_api().hash(&mut h);
             u.monthly_budget_usd.map(|b| (b * 100.0) as i64).hash(&mut h);
             let l = &u.limits;
@@ -1103,14 +1155,7 @@ impl App {
         let yesterday = local_time(t - 86400);
         self.hits_left.clear();
 
-        // active accounts (a session within 7 days) on top, idle ones collapsed at the bottom
-        // order: by the order setting, then by last activity
-        // API accounts are never collapsed: their budget must be visible even without a run in 7 days
-        let mut active: Vec<usize> = (0..self.accounts.len())
-            .filter(|&i| self.accounts[i].is_api() || self.last_activity.get(i).copied().flatten().is_some_and(|p| t - p <= ACTIVE_DAYS * 86400))
-            .collect();
-        display_order(&self.accounts, &self.last_activity, &mut active);
-        let inactive: Vec<usize> = (0..self.accounts.len()).filter(|i| !active.contains(i)).collect();
+        let (active, inactive) = self.display_indexes(t);
         let mut y = head_h + self.dp(4.0) - self.left.offset;
         if let Some(e) = &self.config_error {
             // settings could not be read: defaults apply, the error stays visible on top of the list
@@ -1129,8 +1174,14 @@ impl App {
                 rect(pad, ry + self.dp(2.0), self.dp(18.0), self.dp(20.0)),
                 DT_LEFT | DT_SINGLELINE,
             );
-            y = if u.is_api() { self.draw_api_header(p, &u, ry) } else { self.draw_limits_header(p, &u, ry, t, today, yesterday) };
-            if !u.is_api() && self.config.show_costs {
+            y = if u.is_api() { self.draw_api_header(p, &u, ry) } else { self.draw_limits_header(p, &u, ry, t, today) };
+            // the whole header answers a right click with the account menu; only the part below the fixed title and
+            // search field, which are drawn over the scrolled list
+            let top = (ry - self.dp(6.0)).max(head_h);
+            if y > top {
+                self.hits_left.push((rect(0, top, lw - 1, y - top), Hit::Header(ui)));
+            }
+            if self.account_cost_line(&u) {
                 // subscription: what this month would cost through the API, under the limits
                 let lang = i18n::lang();
                 let s = match self.account_costs(&u) {
@@ -1158,7 +1209,7 @@ impl App {
                 p.text(
                     &self.fonts.small,
                     th.faint,
-                    &i18n::trf(Key::NoSessionsDays, &[&SESSION_DAYS.to_string()]),
+                    &if u.is_new { i18n::tr(Key::NoSessionsYet).to_string() } else { i18n::trf(Key::NoSessionsDays, &[&SESSION_DAYS.to_string()]) },
                     rect(pad + self.dp(22.0), y, width, self.dp(20.0)),
                     DT_LEFT | DT_SINGLELINE,
                 );
@@ -1268,6 +1319,11 @@ impl App {
                 let s = format!("{} ({})", u.name, u.dir_name());
                 p.text(&self.fonts.small, th.faint, &s, rect(pad, y, width / 2 + self.dp(40.0), self.dp(18.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
                 p.text(&self.fonts.small, th.faint, &last_seen, rect(pad, y, width, self.dp(18.0)), DT_RIGHT | DT_SINGLELINE);
+                // an idle account has the same right-click menu (Open Claude Code is most useful here)
+                let (top, bottom) = ((y - self.dp(2.0)).max(head_h), y + self.dp(20.0));
+                if bottom > top {
+                    self.hits_left.push((rect(0, top, lw - 1, bottom - top), Hit::Header(ui)));
+                }
                 y += self.dp(22.0);
             }
         }
@@ -1298,6 +1354,8 @@ impl App {
         if max > 0 {
             p.fill(rect(0, head_h - 1, lw - 1, 1), th.line);
         }
+        // last: its tooltip lies over the search field and the dividing line
+        self.draw_settings_button(p);
         moved
     }
 
@@ -1383,32 +1441,127 @@ impl App {
         }
     }
 
+    /// The settings button on the right of the left header, on the row of the title (DPI scaled).
+    fn settings_button(&self) -> Rect {
+        let size = self.dp(32.0);
+        rect(self.left_width() - self.dp(16.0) - size + self.dp(6.0), self.dp(13.0), size, size)
+    }
+
+    /// Whether a point is on the settings button.
+    fn settings_hit(&self, x: i32, y: i32) -> bool {
+        self.settings_button().contains(x, y)
+    }
+
+    /// The gear (E713) in the header: muted at rest, a hover background and the text colour under the mouse; after
+    /// TIP_DELAY_MS a tooltip "Settings (Ctrl+,)" right-aligned under it.
+    fn draw_settings_button(&self, p: &Canvas) {
+        let th = self.theme;
+        let b = self.settings_button();
+        if self.settings_hover {
+            p.round_rect(b, self.dp(6.0) as f32, th.hover);
+        }
+        let color = if self.settings_hover { th.text } else { th.muted };
+        p.text(&self.fonts.icons, color, &self.glyph(icons::SETTINGS), b, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if self.settings_tip {
+            let tip = i18n::tr(Key::SettingsTip);
+            let w = p.text_width(&self.fonts.small, tip) + self.dp(16.0);
+            let h = self.dp(24.0);
+            let o = rect((b.x + b.w - w).max(self.dp(4.0)), b.y + b.h + self.dp(4.0), w, h);
+            p.round_rect(o, self.dp(4.0) as f32, th.line);
+            p.round_rect(rect(o.x + 1, o.y + 1, o.w - 2, o.h - 2), self.dp(4.0) as f32 - 1.0, th.background);
+            p.text(&self.fonts.small, th.text, tip, o, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    /// The mouse moved: the hover of the settings button; true when it changed (a redraw is needed). Entering starts
+    /// the tooltip timer, leaving hides the tooltip.
+    fn settings_hover_at(&mut self, x: i32, y: i32) -> bool {
+        if self.snapshot_settings_hover {
+            return false;
+        }
+        let over = self.drag.is_none() && self.settings_hit(x, y);
+        if over == self.settings_hover {
+            return false;
+        }
+        self.settings_hover = over;
+        self.settings_tip = false;
+        if self.hwnd != 0 {
+            unsafe {
+                if over {
+                    SetTimer(self.hwnd, TIMER_TIP, TIP_DELAY_MS, null());
+                } else {
+                    KillTimer(self.hwnd, TIMER_TIP);
+                }
+            }
+        }
+        true
+    }
+
+    /// A press on the window: true when it hit the settings button. The click ends the hover and its tooltip, and
+    /// stops the tooltip timer, so a late timer cannot show the tooltip over the settings window (AGENTS.md 12a).
+    fn settings_click(&mut self, x: i32, y: i32) -> bool {
+        if !self.settings_hit(x, y) {
+            return false;
+        }
+        self.settings_tip = false;
+        if !self.snapshot_settings_hover {
+            self.settings_hover = false;
+        }
+        if self.hwnd != 0 {
+            unsafe { KillTimer(self.hwnd, TIMER_TIP) };
+        }
+        true
+    }
+
+    /// The tooltip timer fired: the tooltip shows only while the mouse still rests on the button. True when it shows.
+    fn on_tip_timer(&mut self) -> bool {
+        self.settings_tip = self.settings_hover;
+        self.settings_tip
+    }
+
+    /// Whether a subscription account shows the line "API-equivalent: … this month" under its limits.
+    fn account_cost_line(&self, u: &Account) -> bool {
+        !u.is_api() && self.config.show_costs && self.config.show_account_cost
+    }
+
     /// Padding and content width of the left panel.
     fn left_metrics(&self) -> (i32, i32) {
         let pad = self.dp(16.0);
         (pad, self.left_width() - 2 * pad)
     }
 
-    /// Header of an API account from its name row down: the monthly budget bar (spending fills it later) and the credit badge.
-    /// Returns the y where the sessions start.
+    /// Header of an API account from its name row down: this month's sum on the right of the name, the monthly budget bar
+    /// and the credit badge. Returns the y where the sessions start.
     fn draw_api_header(&self, p: &Canvas, u: &Account, ry: i32) -> i32 {
         let th = self.theme;
         let (pad, width) = self.left_metrics();
+        // this month's spending against the budget, colours as a limit
+        let month_sum = if self.config.show_costs { self.account_costs(u).map(|c| c.month.clone()) } else { None };
+        let month = month_sum.as_ref().map(|s| s.usd);
+        let share = budget_share(month, u.monthly_budget_usd);
+        let lang = i18n::lang();
+        let (right, caption) = api_header_texts_in(lang, self.config.show_costs, month_sum.as_ref(), u.monthly_budget_usd);
+        let right = right.unwrap_or_default();
+        let right_w = p.text_width(&self.fonts.bold, &right);
         p.text(
             &self.fonts.bold,
             th.text,
             &u.name,
-            rect(pad + self.dp(22.0), ry, width - self.dp(30.0), self.dp(22.0)),
+            rect(pad + self.dp(22.0), ry, width - self.dp(30.0) - right_w, self.dp(22.0)),
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        p.text(
+            &self.fonts.bold,
+            limit_color(&th, share.unwrap_or(0.0)),
+            &right,
+            rect(pad + width - right_w, ry, right_w, self.dp(22.0)),
+            DT_LEFT | DT_SINGLELINE,
         );
         let by = ry + self.dp(26.0);
         let bh = self.dp(4.0);
-        p.round_rect(rect(pad, by, width, bh), bh as f32 / 2.0, th.line);
-        // this month's spending against the budget, colours as a limit
-        let month_sum = if self.config.show_costs { self.account_costs(u).map(|c| c.month.clone()) } else { None };
-        let month = month_sum.as_ref().map(|s| s.usd);
-        if let (Some(usd), Some(b)) = (month, u.monthly_budget_usd) {
-            let share = usd / b * 100.0;
+        // the bar only with a budget above 0 and a known sum (an empty track would read as 0 %); the height stays
+        if let Some(share) = share {
+            p.round_rect(rect(pad, by, width, bh), bh as f32 / 2.0, th.line);
             let w = ((share.clamp(0.0, 100.0) / 100.0) * width as f64).round() as i32;
             if w > 0 {
                 p.round_rect(rect(pad, by, w.max(bh), bh), bh as f32 / 2.0, limit_color(&th, share));
@@ -1420,16 +1573,6 @@ impl App {
         let o = rect(pad + width - sw, by + self.dp(8.0), sw, self.dp(18.0));
         p.round_rect(o, self.dp(9.0) as f32, th.hover);
         p.text(&self.fonts.small, th.muted, badge, rect(o.x + self.dp(6.0), o.y, sw - self.dp(12.0), o.h), DT_LEFT | DT_SINGLELINE);
-        let lang = i18n::lang();
-        let caption = match (self.config.show_costs, month_sum.as_ref(), u.monthly_budget_usd) {
-            (true, None, _) => i18n::tr(Key::CostsCounting).to_string(),
-            (true, Some(s), Some(b)) => {
-                costs::with_unpriced_in(lang, i18n::tf(lang, Key::BudgetMonth, &[&costs::month_amount_in(lang, s), &i18n::amount(lang, b)]), s)
-            }
-            (true, Some(s), None) => costs::with_unpriced_in(lang, i18n::tf(lang, Key::MonthTotal, &[&costs::month_amount_in(lang, s)]), s),
-            (false, _, Some(b)) => i18n::trf(Key::BudgetPerMonth, &[&i18n::amount(i18n::lang(), b)]),
-            (false, _, None) => i18n::tr(Key::NoBudget).to_string(),
-        };
         p.text(
             &self.fonts.small,
             th.muted,
@@ -1443,16 +1586,15 @@ impl App {
     /// Header of a subscription account from its name row down: the 7-day share on the right, bars for 7 days and 5 hours,
     /// then resets and the age of the value. Without any value a hint how to turn limits on (a click opens docs/limits.md).
     /// Returns the y where the sessions start.
-    fn draw_limits_header(&mut self, p: &Canvas, u: &Account, ry: i32, t: i64, today: LocalTime, yesterday: LocalTime) -> i32 {
+    fn draw_limits_header(&mut self, p: &Canvas, u: &Account, ry: i32, t: i64, today: LocalTime) -> i32 {
         let th = self.theme;
         let (pad, width) = self.left_metrics();
         let l = &u.limits;
-        let live = |w: &Option<LimitWindow>| w.as_ref().filter(|w| !w.is_expired(t)).map(|w| w.percent);
-        let (seven, five) = (live(&l.seven_day), live(&l.five_hour));
-        let headline = seven.map(|x| (i18n::tr(Key::Limit7d), x)).or(five.map(|x| (i18n::tr(Key::Limit5h), x)));
-        let right = headline.map(|(n, x)| format!("{n} {}", i18n::percent(i18n::lang(), x))).unwrap_or_default();
+        let headline = limit_headline_in(i18n::lang(), l, t);
+        let share = headline.as_ref().map(|(_, x)| *x);
+        let right = headline.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
         let right_w = p.text_width(&self.fonts.bold, &right);
-        let right_color = headline.map(|(_, x)| limit_color(&th, x)).unwrap_or(th.muted);
+        let right_color = share.map(|x| limit_color(&th, x)).unwrap_or(th.muted);
         p.text(
             &self.fonts.bold,
             th.text,
@@ -1484,25 +1626,32 @@ impl App {
             }
             return by + self.dp(32.0);
         }
-        let (h7, h5, gap) = (self.dp(4.0), self.dp(3.0), self.dp(3.0));
-        bar(by, h7, seven);
-        let mut bars_end = by + h7;
-        // no five-hour value at all (a CSV with weekly rows only): no empty second track
-        if l.five_hour.is_some() {
-            bar(bars_end + gap, h5, five);
-            bars_end += gap + h5;
-        }
-        let (line, age, stale) = limit_caption(l, t, today, yesterday);
+        // one bar, as before: the share shown on the right (the week, or five hours when the week is not known)
+        let bh = self.dp(4.0);
+        bar(by, bh, share);
+        let (lines, age, stale) = limit_caption(l, t, today);
         let color = if stale { th.faint } else { th.muted };
-        let mut cy = bars_end + self.dp(5.0);
-        let joined = [line.as_str(), age.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
-        if line.is_empty() || age.is_empty() || p.text_width(&self.fonts.small, &joined) <= width {
-            p.text(&self.fonts.small, color, &joined, rect(pad, cy, width, line_h), flags);
+        let mut cy = by + bh + self.dp(5.0);
+        let first = lines.first().map(String::as_str).unwrap_or("");
+        let joined = [first, age.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+        let mut rows: Vec<&str> = Vec::new();
+        if first.is_empty() || age.is_empty() || p.text_width(&self.fonts.small, &joined) <= width {
+            rows.push(&joined);
         } else {
             // too long for one line: the age goes on its own line
-            p.text(&self.fonts.small, color, &line, rect(pad, cy, width, line_h), flags);
-            cy += self.dp(17.0);
-            p.text(&self.fonts.small, color, &age, rect(pad, cy, width, line_h), flags);
+            rows.push(first);
+            rows.push(&age);
+        }
+        rows.extend(lines.iter().skip(1).map(String::as_str));
+        // the five-hour line under the week (the last row) in the limit colour from 75 %, so a near limit is seen
+        let five_color = five_hour_alert(l, t, stale).map(|x| limit_color(&th, x));
+        let last = rows.len() - 1;
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 {
+                cy += self.dp(17.0);
+            }
+            let c = if i == last { five_color.unwrap_or(color) } else { color };
+            p.text(&self.fonts.small, c, row, rect(pad, cy, width, line_h), flags);
         }
         cy + self.dp(24.0)
     }
@@ -2001,6 +2150,7 @@ impl App {
     /// Mouse moved; true when a redraw is needed. Dragging moves the thumb with the mouse; otherwise the bars under the
     /// mouse widen.
     fn mouse_move(&mut self, x: i32, y: i32) -> bool {
+        let button = self.settings_hover_at(x, y);
         if let Some((panel, grab_dy)) = self.drag {
             let Some(m) = self.metrics_of(panel) else { return false };
             let offset = scrollbar::offset_from_drag(&m, grab_dy, y);
@@ -2015,10 +2165,10 @@ impl App {
             return self.left.set(offset);
         }
         if self.snapshot_bar.is_some() {
-            return false;
+            return button;
         }
         let over = self.scrollbar_hit(x, y).map(|(p, _)| p);
-        let mut changed = false;
+        let mut changed = button;
         for panel in [Panel::Left, Panel::Right] {
             let held = self.repeat == Some(panel);
             let s = self.scroll_state(panel);
@@ -2040,10 +2190,11 @@ impl App {
     /// The mouse left the window: both bars thin again (not while one is dragged); true when a redraw is needed.
     fn mouse_leave(&mut self) -> bool {
         self.tracking_mouse = false;
+        let button = self.settings_hover_at(-1, -1);
         if self.drag.is_some() || self.repeat.is_some() || self.snapshot_bar.is_some() {
-            return false;
+            return button;
         }
-        let mut changed = false;
+        let mut changed = button;
         for s in [&mut self.left, &mut self.right] {
             changed |= s.state != BarState::Rest;
             s.state = BarState::Rest;
@@ -2097,7 +2248,7 @@ impl App {
                 return true;
             }
             Some(Hit::Link(url)) => open_link(&url),
-            None => {}
+            Some(Hit::Header(_)) | None => {}
         }
         false
     }
@@ -2108,44 +2259,88 @@ fn file_mtime(p: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// Caption under the limit bars: the windows with their resets ("5h 23.5% · reset 21:15 · 7d reset <day> 23:00"),
-/// the age of the newest value and whether it is older than LIMIT_STALE_S. A window past its reset says so instead of
-/// an old share.
-fn limit_caption_in(lang: Lang, l: &Limits, t: i64, today: LocalTime, yesterday: LocalTime) -> (String, String, bool) {
-    let mut parts: Vec<String> = Vec::new();
-    let reset = |r: i64| i18n::tf(lang, Key::LimitReset, &[&i18n::when(lang, local_time(r), today, yesterday)]);
-    let (n5, n7) = (i18n::t(lang, Key::Limit5h), i18n::t(lang, Key::Limit7d));
-    if let Some(w) = &l.five_hour {
-        parts.push(if w.is_expired(t) {
-            format!("{n5} {}", i18n::t(lang, Key::LimitAfterReset))
-        } else {
-            match w.resets_at {
-                Some(r) => format!("{n5} {} · {}", i18n::percent(lang, w.percent), reset(r)),
-                None => format!("{n5} {}", i18n::percent(lang, w.percent)),
-            }
+/// Captions under the limit bar of a subscription account, the way the header read before TrayHawk:
+/// the week ("week · resets Thu 10 Dec 12:00"), then the five-hour window when it is known ("5 h · 23.5% · resets 22:15").
+/// Also returns the age of the newest value ("measured 13 min ago", joined to the first line when it fits) and whether
+/// it is older than LIMIT_STALE_S. A window past its reset says so instead of an old share.
+fn limit_caption_in(lang: Lang, l: &Limits, t: i64, today: LocalTime) -> (Vec<String>, String, bool) {
+    let mut lines: Vec<String> = Vec::new();
+    // rounded to the whole minute: a reset at 11:59:59 reads "12:00"
+    let reset = |r: i64| i18n::tf(lang, Key::LimitResets, &[&i18n::reset_when(lang, local_time(r + 30), today)]);
+    let after = i18n::t(lang, Key::LimitAfterReset);
+    if let Some(w) = &l.seven_day {
+        let week = i18n::t(lang, Key::LimitWeek);
+        lines.push(match (w.is_expired(t), w.resets_at) {
+            (true, _) => format!("{week} · {after}"),
+            (false, Some(r)) => format!("{week} · {}", reset(r)),
+            (false, None) => week.to_string(),
         });
     }
-    if let Some(w) = &l.seven_day {
-        parts.push(if w.is_expired(t) {
-            format!("{n7} {}", i18n::t(lang, Key::LimitAfterReset))
-        } else {
-            match w.resets_at {
-                Some(r) => format!("{n7} {}", reset(r)),
-                None => format!("{n7} {}", i18n::percent(lang, w.percent)),
-            }
+    if let Some(w) = &l.five_hour {
+        let five = i18n::t(lang, Key::LimitFiveHours);
+        lines.push(match (w.is_expired(t), w.resets_at) {
+            (true, _) => format!("{five} · {after}"),
+            (false, Some(r)) => format!("{five} · {} · {}", i18n::percent(lang, w.percent), reset(r)),
+            (false, None) => format!("{five} · {}", i18n::percent(lang, w.percent)),
         });
     }
     let (age, stale) = match l.measured_at() {
-        Some(m) if t - m < 60 => (i18n::t(lang, Key::JustNow).to_string(), false),
-        Some(m) => (i18n::tf(lang, Key::LimitAge, &[&i18n::duration(lang, t - m)]), t - m > LIMIT_STALE_S),
+        Some(m) if t - m < 60 => (i18n::t(lang, Key::LimitMeasuredNow).to_string(), false),
+        Some(m) => (i18n::tf(lang, Key::LimitMeasured, &[&i18n::duration(lang, t - m)]), t - m > LIMIT_STALE_S),
         None => (String::new(), false),
     };
-    (parts.join(" · "), age, stale)
+    (lines, age, stale)
 }
 
 /// `limit_caption_in` in the current language.
-fn limit_caption(l: &Limits, t: i64, today: LocalTime, yesterday: LocalTime) -> (String, String, bool) {
-    limit_caption_in(i18n::lang(), l, t, today, yesterday)
+fn limit_caption(l: &Limits, t: i64, today: LocalTime) -> (Vec<String>, String, bool) {
+    limit_caption_in(i18n::lang(), l, t, today)
+}
+
+/// The share on the right of a subscription header: the 7-day window without a prefix ("84.8%"), as before; only when
+/// the week is unknown or past its reset the five-hour window with its name ("5 h 23.5%").
+fn limit_headline_in(lang: Lang, l: &Limits, t: i64) -> Option<(String, f64)> {
+    let live = |w: &Option<LimitWindow>| w.as_ref().filter(|w| !w.is_expired(t)).map(|w| w.percent);
+    match (live(&l.seven_day), live(&l.five_hour)) {
+        (Some(x), _) => Some((i18n::percent(lang, x), x)),
+        (None, Some(x)) => Some((format!("{} {}", i18n::t(lang, Key::LimitFiveHours), i18n::percent(lang, x)), x)),
+        (None, None) => None,
+    }
+}
+
+/// Header of an API account: the sum of this month on the right ("124.79 USD", "≥ …" with unpriced requests) and the
+/// caption under the bar ("of 190 USD this month"). None for the sum while the first count runs or with show_costs off.
+/// A budget of 0 or below counts as no budget.
+fn api_header_texts_in(lang: Lang, show_costs: bool, month: Option<&costs::Summary>, budget: Option<f64>) -> (Option<String>, String) {
+    let budget = budget.filter(|b| *b > 0.0);
+    let right = match (show_costs, month) {
+        (true, Some(s)) => Some(i18n::tf(lang, Key::Usd, &[&costs::month_amount_in(lang, s)])),
+        _ => None,
+    };
+    let caption = match (show_costs, month, budget) {
+        (true, None, _) => i18n::t(lang, Key::CostsCounting).to_string(),
+        (true, Some(s), Some(b)) => costs::with_unpriced_in(lang, i18n::tf(lang, Key::MonthOfBudget, &[&i18n::amount(lang, b)]), s),
+        (true, Some(s), None) => costs::with_unpriced_in(lang, i18n::t(lang, Key::ThisMonth).to_string(), s),
+        (false, _, Some(b)) => i18n::tf(lang, Key::BudgetPerMonth, &[&i18n::amount(lang, b)]),
+        (false, _, None) => i18n::t(lang, Key::NoBudget).to_string(),
+    };
+    (right, caption)
+}
+
+/// The share of the five-hour window when its own line (under the week) is drawn in the limit colour: from 75 %,
+/// not past its reset and not stale. Without the week the five hours are the headline on the right instead.
+fn five_hour_alert(l: &Limits, t: i64, stale: bool) -> Option<f64> {
+    l.seven_day.as_ref()?;
+    l.five_hour.as_ref().filter(|w| !stale && !w.is_expired(t) && w.percent >= 75.0).map(|w| w.percent)
+}
+
+/// The budget bar of an API account: this month's share of the budget in percent; None (no bar) without a sum or with a
+/// budget of 0 or below.
+fn budget_share(month: Option<f64>, budget: Option<f64>) -> Option<f64> {
+    match (month, budget) {
+        (Some(usd), Some(b)) if b > 0.0 => Some(usd / b * 100.0),
+        _ => None,
+    }
 }
 
 /// Opens a link in the default browser (a user action; the app itself makes no network call).
@@ -2236,6 +2431,86 @@ unsafe fn show_tray_menu(h: HWND) {
     }
 }
 
+impl App {
+    /// The account whose header is at client (x, y) in the left panel.
+    fn header_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.hits_left.iter().find_map(|(o, k)| match k {
+            Hit::Header(i) if o.contains(x, y) => Some(*i),
+            _ => None,
+        })
+    }
+
+    /// For Shift+F10: the header of the selected session's account, else the first header; with its rectangle.
+    fn keyboard_header(&self) -> Option<(usize, Rect)> {
+        let want = self.selected.as_ref().and_then(|p| self.sessions.iter().find(|s| &s.path == p)).map(|s| s.account);
+        let headers = self.hits_left.iter().filter_map(|(o, k)| if let Hit::Header(i) = k { Some((*i, *o)) } else { None });
+        let all: Vec<(usize, Rect)> = headers.collect();
+        all.iter().find(|(i, _)| Some(*i) == want).or(all.first()).copied()
+    }
+}
+
+/// The menu on an account header at screen point `pt`, then its command.
+unsafe fn show_header_menu(h: HWND, ui: usize, pt: POINT) {
+    let Some((items, dir, home)) = with_app(|a| {
+        let u = a.accounts.get(ui)?;
+        Some((tray_menu::header_menu_in(i18n::lang(), a.demo.is_some()), u.dir.clone(), a.home.clone()))
+    })
+    .flatten() else {
+        return;
+    };
+    let menu = CreatePopupMenu();
+    if menu == 0 {
+        return;
+    }
+    append_items(menu, &items);
+    SetForegroundWindow(h);
+    let id = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, h, null());
+    PostMessageW(h, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    match tray_menu::header_command(id.max(0) as u32) {
+        Some(tray_menu::HeaderCmd::OpenClaude) => {
+            let Some(home) = home else { return };
+            if let Err(e) = crate::launch::open_claude(crate::launch::account_arg(&dir, Some(&home)), &home) {
+                message_box(h, &e.message(), "TrayHawk", MB_ICONERROR);
+            }
+        }
+        Some(tray_menu::HeaderCmd::OpenFolder) => open_path(&dir),
+        Some(tray_menu::HeaderCmd::Settings) => open_settings(h),
+        None => {}
+    }
+}
+
+/// Test snapshot of the open header menu: the main window and the menu (a separate window) in one picture.
+unsafe fn take_menu_snapshot(h: HWND, path: &Path) -> Result<String, String> {
+    let class = ws("#32768");
+    let menu = FindWindowW(class.as_ptr(), null());
+    if menu == 0 {
+        return Err("no menu window".into());
+    }
+    let (mut wr, mut mr) = (RECT::default(), RECT::default());
+    GetWindowRect(h, &mut wr);
+    GetWindowRect(menu, &mut mr);
+    let (ww, wh, mw, mh) = (wr.right - wr.left, wr.bottom - wr.top, mr.right - mr.left, mr.bottom - mr.top);
+    let main = Canvas::new(ww, wh).ok_or("canvas")?;
+    PrintWindow(h, main.dc, PW_RENDERFULLCONTENT);
+    let m = Canvas::new(mw, mh).ok_or("canvas")?;
+    PrintWindow(menu, m.dc, 0);
+    if m.pixels().iter().all(|c| c & 0x00FF_FFFF == 0) {
+        // PrintWindow gave nothing: the menu is on top of everything, take it from the screen
+        let screen = GetDC(0);
+        BitBlt(m.dc, 0, 0, mw, mh, screen, mr.left, mr.top, SRCCOPY);
+        ReleaseDC(0, screen);
+    }
+    let (l, t) = (wr.left.min(mr.left), wr.top.min(mr.top));
+    let (w, hh) = (wr.right.max(mr.right) - l, wr.bottom.max(mr.bottom) - t);
+    let all = Canvas::new(w, hh).ok_or("canvas")?;
+    all.fill(rect(0, 0, w, hh), 0x00FF_FFFF);
+    BitBlt(all.dc, wr.left - l, wr.top - t, ww, wh, main.dc, 0, 0, SRCCOPY);
+    BitBlt(all.dc, mr.left - l, mr.top - t, mw, mh, m.dc, 0, 0, SRCCOPY);
+    draw::save_bmp(path, &all.snapshot_pixels(), w, hh).map_err(|e| e.to_string())?;
+    Ok(format!("{w} x {hh} px, menu at {},{}", mr.left - l, mr.top - t))
+}
+
 unsafe fn message_box(h: HWND, text: &str, caption: &str, kind: u32) -> i32 {
     let (t, c) = (ws(text), ws(caption));
     MessageBoxW(h, t.as_ptr(), c.as_ptr(), kind | MB_SETFOREGROUND)
@@ -2286,6 +2561,14 @@ pub(crate) fn shown_accounts() -> Option<Vec<(PathBuf, String)>> {
     with_app(|a| a.accounts.iter().map(|u| (u.dir.clone(), u.name.clone())).collect())
 }
 
+/// Account folders in the order the main window draws them (active ones, then idle ones).
+pub(crate) fn display_dirs() -> Option<Vec<PathBuf>> {
+    with_app(|a| {
+        let (active, inactive) = a.display_indexes(now());
+        active.into_iter().chain(inactive).filter_map(|i| a.accounts.get(i).map(|u| u.dir.clone())).collect()
+    })
+}
+
 /// The settings window saved config.json: read it now instead of on the next tick.
 pub(crate) fn config_saved() {
     if let Some(h) = with_app(|a| {
@@ -2311,6 +2594,7 @@ fn open_settings(h: HWND) {
         shown: a.accounts.iter().map(|u| (u.dir.clone(), u.name.clone())).collect(),
         theme: a.theme,
         scale: a.scale,
+        home: a.home.clone(),
     });
     if let Some(ctx) = ctx {
         crate::settings_window::open(ctx);
@@ -2473,8 +2757,18 @@ pub fn run(v: Options) -> i32 {
             ShowWindow(hwnd, if test_mode { SW_SHOWNOACTIVATE } else { SW_SHOW });
             UpdateWindow(hwnd);
         }
-        if test_mode && v.settings {
+        if test_mode && (v.settings || v.settings_drag.is_some()) {
             open_settings(hwnd);
+            if let Some((from, slot)) = v.settings_drag {
+                crate::settings_window::snapshot_drag(from, slot);
+            }
+        }
+        if test_mode {
+            if let Some(text) = &v.add_account {
+                open_settings(hwnd);
+                crate::settings_window::snapshot_add_account(text);
+            }
+            with_app(|a| a.snapshot_header_menu = v.header_menu);
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -2578,7 +2872,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
                 ScreenToClient(h, &mut pt);
-                if with_app(|a| a.hits_thumbs.iter().any(|(r, _)| r.contains(pt.x, pt.y))) == Some(true) {
+                if with_app(|a| a.settings_hit(pt.x, pt.y) || a.hits_thumbs.iter().any(|(r, _)| r.contains(pt.x, pt.y))) == Some(true) {
                     SetCursor(LoadCursorW(0, IDC_HAND as *const u16));
                     return 1;
                 }
@@ -2586,6 +2880,14 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             DefWindowProcW(h, msg, wp, lp)
         }
         WM_TIMER => {
+            if wp == TIMER_TIP {
+                // the mouse rested on the settings button: show its tooltip
+                KillTimer(h, TIMER_TIP);
+                if with_app(|a| a.on_tip_timer()) == Some(true) {
+                    redraw(h);
+                }
+                return 0;
+            }
             if wp == TIMER_SCROLL_REPEAT {
                 // a held click on the track: after the first delay a page step every REPEAT_NEXT_MS towards the mouse,
                 // until the thumb reaches it; the timer runs until the capture ends, so moving the mouse further along the
@@ -2604,6 +2906,20 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         KillTimer(h, TIMER_SCROLL_REPEAT);
                     }
                 }
+                return 0;
+            }
+            if wp == TIMER_MENU_SHOT {
+                KillTimer(h, TIMER_MENU_SHOT);
+                if let Some(c) = with_app(|a| a.snapshot.clone()).flatten() {
+                    match take_menu_snapshot(h, &c) {
+                        Ok(t) => {
+                            println!("Snapshot {}: {t}", c.display());
+                            with_app(|a| a.snapshot = None);
+                        }
+                        Err(e) => eprintln!("Snapshot failed: {e}"),
+                    }
+                }
+                EndMenu();
                 return 0;
             }
             if wp == TIMER_SNAPSHOT {
@@ -2627,6 +2943,17 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     return 0;
                 }
                 KillTimer(h, TIMER_SNAPSHOT);
+                if with_app(|a| a.snapshot_header_menu) == Some(true) {
+                    // the menu on the first header; the timer takes the picture inside the menu loop and closes it
+                    if let Some(Some((ui, r))) = with_app(|a| a.keyboard_header()) {
+                        let mut pt = POINT { x: r.x + r.w / 3, y: r.y + r.h / 2 };
+                        ClientToScreen(h, &mut pt);
+                        SetTimer(h, TIMER_MENU_SHOT, 600, null());
+                        show_header_menu(h, ui, pt);
+                    }
+                    DestroyWindow(h);
+                    return 0;
+                }
                 let target = with_app(|a| a.snapshot.clone()).flatten();
                 // --snapshot-settings: the settings window instead of the main one
                 let shot = crate::settings_window::hwnd().unwrap_or(h);
@@ -2687,9 +3014,38 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             });
             DefWindowProcW(h, msg, wp, lp)
         }
+        WM_CONTEXTMENU => {
+            let (sx, sy) = ((lp & 0xFFFF) as u16 as i16 as i32, ((lp >> 16) & 0xFFFF) as u16 as i16 as i32);
+            let target = if sx == -1 && sy == -1 {
+                // Shift+F10 or the menu key: the header of the selected session's account
+                with_app(|a| a.keyboard_header()).flatten().map(|(ui, r)| {
+                    let mut pt = POINT { x: r.x + r.w / 3, y: r.y + r.h / 2 };
+                    ClientToScreen(h, &mut pt);
+                    (ui, pt)
+                })
+            } else {
+                let mut c = POINT { x: sx, y: sy };
+                ScreenToClient(h, &mut c);
+                with_app(|a| a.header_at(c.x, c.y)).flatten().map(|ui| (ui, POINT { x: sx, y: sy }))
+            };
+            match target {
+                Some((ui, pt)) => {
+                    show_header_menu(h, ui, pt);
+                    0
+                }
+                None => DefWindowProcW(h, msg, wp, lp),
+            }
+        }
         // the class has CS_DBLCLKS: a quick second click comes as a double click and must act like a press too
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = mouse_pos(lp);
+            // the gear in the left header opens the same settings window as the tray menu and Ctrl+,
+            if with_app(|a| a.settings_click(x, y)) == Some(true) {
+                KillTimer(h, TIMER_TIP);
+                redraw(h);
+                open_settings(h);
+                return 0;
+            }
             match with_app(|a| a.mouse_down(x, y)) {
                 Some(MouseDown::Drag) => {
                     SetCapture(h);
@@ -2866,26 +3222,104 @@ mod tests {
     #[test]
     fn limit_captions() {
         let t = 1_796_670_000;
-        let (today, yesterday) = (local_time(t), local_time(t - 86400));
+        let today = local_time(t);
         let w = |percent: f64, resets_at: Option<i64>, measured_at: i64| Some(LimitWindow { percent, resets_at, measured_at: Some(measured_at) });
         let five_reset = t + 2 * 3600;
-        let l = Limits { five_hour: w(23.5, Some(five_reset), t - 240), seven_day: w(41.2, Some(t + 3 * 86400), t - 300), ..Default::default() };
-        let (line, age, stale) = limit_caption(&l, t, today, yesterday);
-        assert!(line.starts_with(&format!("5h 23.5% · reset {}", when(local_time(five_reset), today, yesterday))), "{line}");
-        assert!(line.contains(" · 7d reset "), "{line}");
-        assert_eq!((age.as_str(), stale), ("4 min ago", false));
+        let week_reset = t + 3 * 86400;
+        let l = Limits { five_hour: w(23.5, Some(five_reset), t - 240), seven_day: w(41.2, Some(week_reset), t - 780), ..Default::default() };
+        let (lines, age, stale) = limit_caption_in(Lang::En, &l, t, today);
+        assert_eq!(
+            lines,
+            vec![
+                format!("week · resets {}", i18n::reset_when(Lang::En, local_time(week_reset), today)),
+                format!("5 h · 23.5% · resets {}", i18n::reset_when(Lang::En, local_time(five_reset), today)),
+            ]
+        );
+        assert_eq!((age.as_str(), stale), ("measured 4 min ago", false));
+        // the same header in Slovak (the words themselves are checked in i18n::tests::header_words_as_before)
+        let sk = |k: Key| i18n::t(Lang::Sk, k);
+        let sk_reset = |r: i64| i18n::tf(Lang::Sk, Key::LimitResets, &[&i18n::reset_when(Lang::Sk, local_time(r), today)]);
+        let (lines, age, _) = limit_caption_in(Lang::Sk, &l, t, today);
+        assert_eq!(
+            lines,
+            vec![format!("{} · {}", sk(Key::LimitWeek), sk_reset(week_reset)), format!("{} · 23,5 % · {}", sk(Key::LimitFiveHours), sk_reset(five_reset)),]
+        );
+        assert_eq!(age, i18n::tf(Lang::Sk, Key::LimitMeasured, &["4 min"]));
         // past the reset: no old share; older than 6 hours: stale
         let old = Limits { five_hour: w(90.0, Some(t - 10), t - 7 * 3600), seven_day: w(41.2, None, t - 7 * 3600), ..Default::default() };
-        let (line, age, stale) = limit_caption(&old, t, today, yesterday);
-        assert_eq!(line, "5h after reset · 7d 41.2%");
-        assert_eq!((age.as_str(), stale), ("7 h 00 min ago", true));
+        let (lines, age, stale) = limit_caption_in(Lang::En, &old, t, today);
+        assert_eq!(lines, vec!["week".to_string(), "5 h · after reset".to_string()]);
+        assert_eq!((age.as_str(), stale), ("measured 7 h 00 min ago", true));
+        let (lines, age, _) = limit_caption_in(Lang::Sk, &old, t, today);
+        assert_eq!(lines, vec![sk(Key::LimitWeek).to_string(), format!("{} · {}", sk(Key::LimitFiveHours), sk(Key::LimitAfterReset))]);
+        assert_eq!(age, i18n::tf(Lang::Sk, Key::LimitMeasured, &["7 h 00 min"]));
+        // the week only (a CSV with weekly rows): one line, no five-hour line
         let fresh = Limits { seven_day: w(5.0, None, t - 20), ..Default::default() };
-        assert_eq!(limit_caption(&fresh, t, today, yesterday), ("7d 5.0%".to_string(), "just now".to_string(), false));
-        // Slovak: decimal comma, a space before the percent sign, "pred" for the age
-        let (line, age, _) = limit_caption_in(Lang::Sk, &old, t, today, yesterday);
-        assert_eq!(line, format!("5h {} · 7d {}", i18n::t(Lang::Sk, Key::LimitAfterReset), i18n::percent(Lang::Sk, 41.2)));
-        assert_eq!(age, i18n::tf(Lang::Sk, Key::LimitAge, &["7 h 00 min"]));
-        assert_eq!(limit_caption(&Limits::default(), t, today, yesterday), (String::new(), String::new(), false));
+        assert_eq!(limit_caption_in(Lang::En, &fresh, t, today), (vec!["week".to_string()], "measured just now".to_string(), false));
+        assert_eq!(limit_caption_in(Lang::Sk, &fresh, t, today).1, sk(Key::LimitMeasuredNow));
+        assert_eq!(limit_caption(&Limits::default(), t, today), (Vec::new(), String::new(), false));
+    }
+
+    #[test]
+    fn limit_headline_is_the_week_without_prefix() {
+        let t = 1_796_670_000;
+        let w = |percent: f64, resets_at: Option<i64>| Some(LimitWindow { percent, resets_at, measured_at: Some(t - 60) });
+        let both = Limits { five_hour: w(23.0, Some(t + 600)), seven_day: w(84.8, Some(t + 86400)), ..Default::default() };
+        assert_eq!(limit_headline_in(Lang::Sk, &both, t), Some(("84,8 %".to_string(), 84.8)));
+        assert_eq!(limit_headline_in(Lang::En, &both, t), Some(("84.8%".to_string(), 84.8)));
+        // the week past its reset or unknown: the five-hour window, named
+        let five_only = Limits { five_hour: w(23.0, Some(t + 600)), seven_day: w(84.8, Some(t - 10)), ..Default::default() };
+        assert_eq!(limit_headline_in(Lang::Sk, &five_only, t), Some(("5 h 23,0 %".to_string(), 23.0)));
+        assert_eq!(limit_headline_in(Lang::En, &Limits::default(), t), None);
+    }
+
+    #[test]
+    fn api_header_texts_both_languages() {
+        let month = Summary { usd: 124.79, ..Default::default() };
+        let sk190 = i18n::tf(Lang::Sk, Key::MonthOfBudget, &["190"]);
+        assert_eq!(api_header_texts_in(Lang::Sk, true, Some(&month), Some(190.0)), (Some("124,79 USD".to_string()), sk190));
+        assert_eq!(api_header_texts_in(Lang::En, true, Some(&month), Some(190.0)), (Some("124.79 USD".to_string()), "of 190 USD this month".to_string()));
+        assert_eq!(api_header_texts_in(Lang::En, true, Some(&month), None), (Some("124.79 USD".to_string()), "this month".to_string()));
+        // a budget of 0 or below is no budget: no "of 0 USD", no bar
+        for b in [0.0, -5.0] {
+            assert_eq!(api_header_texts_in(Lang::En, true, Some(&month), Some(b)), (Some("124.79 USD".to_string()), "this month".to_string()));
+            assert_eq!(api_header_texts_in(Lang::Sk, true, Some(&month), Some(b)).1, i18n::t(Lang::Sk, Key::ThisMonth));
+            assert_eq!(api_header_texts_in(Lang::En, false, Some(&month), Some(b)).1, "no budget");
+            assert_eq!(budget_share(Some(124.79), Some(b)), None);
+        }
+        assert_eq!(budget_share(Some(50.0), Some(200.0)), Some(25.0));
+        assert_eq!(budget_share(None, Some(200.0)), None);
+        // unpriced requests: the sum is a lower bound and the caption names the models
+        let partial = Summary { usd: 3.5, unpriced: vec!["claude-new".to_string()], ..Default::default() };
+        let (right, caption) = api_header_texts_in(Lang::En, true, Some(&partial), Some(50.0));
+        assert_eq!(right.as_deref(), Some("≥ 3.50 USD"));
+        assert_eq!(caption, "of 50 USD this month · no price: claude-new");
+        // first count still running, or costs off: no sum on the right
+        assert_eq!(api_header_texts_in(Lang::Sk, true, None, Some(190.0)), (None, i18n::t(Lang::Sk, Key::CostsCounting).to_string()));
+        assert_eq!(api_header_texts_in(Lang::En, false, Some(&month), Some(190.0)), (None, "budget 190 USD per month".to_string()));
+        assert_eq!(api_header_texts_in(Lang::Sk, false, None, None), (None, i18n::t(Lang::Sk, Key::NoBudget).to_string()));
+    }
+
+    #[test]
+    fn reset_times_in_both_languages() {
+        // literal strings, not the function's own format
+        let at = |weekday: u16, day: u16, h: u16, m: u16| LocalTime { year: 2026, month: 12, day, weekday, h, m, s: 0 };
+        let monday = at(1, 7, 9, 0);
+        assert_eq!(i18n::reset_when(Lang::En, at(4, 10, 12, 0), monday), "Thu 10 Dec 12:00");
+        // Slovak literally in i18n.rs (day_and_time_one_english_format): Slovak text stays there
+        assert_eq!(i18n::reset_when(Lang::Sk, at(4, 10, 12, 0), monday), format!("{} 10. 12. 12:00", i18n::weekday_short(Lang::Sk, 4)));
+        // today: the time only
+        assert_eq!(i18n::reset_when(Lang::Sk, at(1, 7, 22, 15), monday), "22:15");
+        assert_eq!(i18n::reset_when(Lang::En, at(1, 7, 8, 5), monday), "8:05");
+        // a reset at hh:mm:59 (Claude Code reports 11:59:59) reads as the next whole minute
+        let t = 1_796_670_000;
+        let base = t + 2 * 86400;
+        let r = base - local_time(base).s as i64 + 59;
+        assert_eq!(local_time(r).s, 59);
+        let next = local_time(r + 1);
+        let l = Limits { seven_day: Some(LimitWindow { percent: 10.0, resets_at: Some(r), measured_at: Some(t - 60) }), ..Default::default() };
+        let (lines, _, _) = limit_caption_in(Lang::En, &l, t, local_time(t));
+        assert!(lines[0].ends_with(&format!(" {}:{:02}", next.h, next.m)), "{lines:?} should end with {}:{:02}", next.h, next.m);
     }
 
     #[test]
@@ -2907,6 +3341,10 @@ mod tests {
             test_instance: false,
             search: None,
             settings: false,
+            settings_hover: false,
+            settings_drag: None,
+            add_account: None,
+            header_menu: false,
         };
         let mut a = App::new(0, 1.0, &v, 0);
         a.width = 1240;
@@ -2922,19 +3360,147 @@ mod tests {
         let mut api = Account::sample(r"C:\Users\Alice\.claude-billing", "api");
         api.kind = crate::config::AccountKind::Api;
         let canvas = Canvas::new(a.width, a.height).unwrap();
-        let (today, yesterday) = (local_time(t), local_time(t - 86400));
-        let y_off = a.draw_limits_header(&canvas, &off, 0, t, today, yesterday);
+        let today = local_time(t);
+        let y_off = a.draw_limits_header(&canvas, &off, 0, t, today);
         assert!(matches!(a.hits_left.last(), Some((_, Hit::Link(url))) if url == LIMITS_DOCS_URL));
         let links = a.hits_left.len();
-        let y_on = a.draw_limits_header(&canvas, &on, 0, t, today, yesterday);
+        let y_on = a.draw_limits_header(&canvas, &on, 0, t, today);
         assert_eq!(a.hits_left.len(), links, "no link when limits are known");
-        assert!(y_on > y_off, "two bars and the caption need more room: {y_on} vs {y_off}");
+        assert!(y_on > y_off, "the week and five-hour lines need more room: {y_on} vs {y_off}");
         assert_eq!(a.draw_api_header(&canvas, &api, 0), y_off, "an API header keeps its old height");
         // an account whose status line runs without limits gets no link
         let mut waiting = off.clone();
         waiting.limits.status_seen_at = Some(t);
-        a.draw_limits_header(&canvas, &waiting, 0, t, today, yesterday);
+        a.draw_limits_header(&canvas, &waiting, 0, t, today);
         assert_eq!(a.hits_left.len(), links);
+        // the "API-equivalent … this month" line: subscriptions only, off with show_account_cost or show_costs
+        assert!(a.account_cost_line(&on) && !a.account_cost_line(&api));
+        a.config.show_account_cost = false;
+        assert!(!a.account_cost_line(&on));
+        a.config.show_account_cost = true;
+        a.config.show_costs = false;
+        assert!(!a.account_cost_line(&on));
+    }
+
+    #[test]
+    fn settings_button_hit_and_hover() {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let mut a = App::new(0, scale, &options(None), 0);
+            a.width = (1240.0 * scale) as i32;
+            a.height = (820.0 * scale) as i32;
+            let b = a.settings_button();
+            let lw = a.left_width();
+            // DPI scaled, on the title row of the left header, right-aligned clear of the left scrollbar
+            assert_eq!((b.w, b.h), (a.dp(32.0), a.dp(32.0)), "scale {scale}");
+            assert!(b.x > lw / 2 && b.x + b.w <= lw - a.dp(8.0), "scale {scale}: {b:?} in {lw}");
+            assert!(b.y >= 0 && b.y + b.h <= a.dp(60.0), "scale {scale}: inside the header");
+            let (cx, cy) = (b.x + b.w / 2, b.y + b.h / 2);
+            assert!(a.settings_hit(cx, cy) && a.settings_hit(b.x, b.y) && a.settings_hit(b.x + b.w - 1, b.y + b.h - 1));
+            assert!(!a.settings_hit(b.x - 1, cy) && !a.settings_hit(cx, b.y + b.h) && !a.settings_hit(b.x + b.w, cy));
+            // the title and a session row are not the button
+            assert!(!a.settings_hit(a.dp(60.0), cy) && !a.settings_hit(cx, a.dp(120.0)));
+            // hover: entering redraws, the tooltip waits for its timer, staying does not redraw, leaving clears both
+            assert!(a.mouse_move(cx, cy));
+            assert!(a.settings_hover && !a.settings_tip);
+            assert!(!a.mouse_move(cx + 1, cy));
+            a.settings_tip = true;
+            assert!(a.mouse_move(cx, a.dp(200.0)));
+            assert!(!a.settings_hover && !a.settings_tip);
+            assert!(a.mouse_move(cx, cy) && a.mouse_leave());
+            assert!(!a.settings_hover);
+        }
+        // the snapshot switch keeps the hover and the tooltip on
+        let mut v = options(None);
+        v.settings_hover = true;
+        let mut a = App::new(0, 1.0, &v, 0);
+        a.width = 1240;
+        a.height = 820;
+        assert!(a.settings_hover && a.settings_tip);
+        assert!(!a.mouse_leave() && a.settings_hover);
+        // the tooltip text in both languages
+        assert_eq!(i18n::t(Lang::En, Key::SettingsTip), "Settings (Ctrl+,)");
+        assert_eq!(i18n::t(Lang::Sk, Key::SettingsTip), "Nastavenia (Ctrl+,)");
+    }
+
+    #[test]
+    fn five_hour_line_coloured_from_75() {
+        let t = 1_796_670_000;
+        let w = |percent: f64, resets_at: i64| Some(LimitWindow { percent, resets_at: Some(resets_at), measured_at: Some(t - 60) });
+        let l = |five: f64| Limits { five_hour: w(five, t + 600), seven_day: w(40.0, t + 86400), ..Default::default() };
+        assert_eq!(five_hour_alert(&l(74.9), t, false), None);
+        assert_eq!(five_hour_alert(&l(80.0), t, false), Some(80.0));
+        // stale, past its reset, or without the week line: muted as the rest
+        assert_eq!(five_hour_alert(&l(80.0), t, true), None);
+        assert_eq!(five_hour_alert(&Limits { five_hour: w(80.0, t - 10), seven_day: w(40.0, t + 86400), ..Default::default() }, t, false), None);
+        assert_eq!(five_hour_alert(&Limits { five_hour: w(80.0, t + 600), ..Default::default() }, t, false), None);
+    }
+
+    #[test]
+    fn signature_changes_with_show_account_cost() {
+        // a change of these switches in config.json must redraw at once, not within a minute
+        let mut a = App::new(0, 1.0, &options(None), 0);
+        let t = 1_796_670_000;
+        let before = a.compute_signature(t);
+        a.config.show_account_cost = !a.config.show_account_cost;
+        let cost_switched = a.compute_signature(t);
+        assert_ne!(before, cost_switched);
+        a.config.show_costs = !a.config.show_costs;
+        assert_ne!(cost_switched, a.compute_signature(t));
+    }
+
+    #[test]
+    fn tip_timer_after_click_shows_nothing() {
+        let mut a = App::new(0, 1.0, &options(None), 0);
+        a.width = 1240;
+        a.height = 820;
+        let b = a.settings_button();
+        let (cx, cy) = (b.x + b.w / 2, b.y + b.h / 2);
+        // resting without a click: the timer shows the tooltip
+        assert!(a.mouse_move(cx, cy));
+        assert!(a.on_tip_timer() && a.settings_tip);
+        // a click on the gear, then a late timer: no tooltip over the settings window
+        assert!(a.mouse_move(cx, a.dp(200.0)) && a.mouse_move(cx, cy));
+        assert!(a.settings_click(cx, cy));
+        assert!(!a.on_tip_timer());
+        assert!(!a.settings_tip && !a.settings_hover);
+        // a press elsewhere is not the gear
+        assert!(!a.settings_click(cx, a.dp(200.0)));
+        // moving on the gear again hovers again
+        assert!(a.mouse_move(cx + 1, cy) && a.settings_hover);
+    }
+
+    #[test]
+    fn manual_order_taken_on_tick() {
+        let root = std::env::temp_dir().join("trayhawk").join(format!("test-window-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let dirs: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| home.join(format!(".claude-{n}"))).collect();
+        for d in &dirs {
+            std::fs::create_dir_all(d.join("projects")).unwrap();
+        }
+        // API accounts are always among the active ones
+        let list: Vec<String> =
+            dirs.iter().map(|d| format!("{{\"path\":{},\"kind\":\"api\"}}", crate::json::write(&crate::json::J::Str(d.to_string_lossy().into())))).collect();
+        let path = root.join("TrayHawk").join("config.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("{{\"accounts\":[{}]}}", list.join(","))).unwrap();
+        let mut o = options(None);
+        o.config = Some(path.clone());
+        let mut a = App::new(0, 1.0, &o, 0);
+        (a.home, a.env_config_dir, a.data_dir) = (Some(home.clone()), None, None);
+        a.tick();
+        let t = now();
+        let names = |a: &App, idx: &[usize]| idx.iter().map(|&i| a.accounts[i].folder.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&a, &a.display_indexes(t).0), vec!["a", "b", "c"]);
+        let before = a.compute_signature(t);
+        // the settings window saves a dragged order; the next tick takes it
+        crate::config_write::apply(&path, &crate::config_write::ConfigEdit::SetOrder(vec![dirs[2].clone(), dirs[0].clone(), dirs[1].clone()])).unwrap();
+        a.config_mtime = None;
+        a.tick();
+        assert_eq!(a.config.account_order, crate::config::AccountOrder::Manual);
+        assert_eq!(names(&a, &a.display_indexes(t).0), vec!["c", "a", "b"]);
+        assert_ne!(before, a.compute_signature(t));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn options(demo: Option<crate::demo::DemoEnv>) -> Options {
@@ -2954,6 +3520,10 @@ mod tests {
             test_instance: false,
             search: None,
             settings: false,
+            settings_hover: false,
+            settings_drag: None,
+            add_account: None,
+            header_menu: false,
         }
     }
 
@@ -3021,6 +3591,10 @@ mod tests {
             test_instance: false,
             search: None,
             settings: false,
+            settings_hover: false,
+            settings_drag: None,
+            add_account: None,
+            header_menu: false,
         };
         let mut a = App::new(0, scale, &v, 0);
         a.width = (1240.0 * scale) as i32;
@@ -3343,5 +3917,44 @@ mod tests {
         a.search_key(VK_RETURN, false, false);
         assert_eq!(a.search.current, Some(0), "Enter goes forward");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn header_hit_and_new_account_shown() {
+        let mut a = App::new(0, 1.0, &options(None), 0);
+        (a.width, a.height) = (1240, 820);
+        let t = 1_796_670_000;
+        let mut new = Account::sample("C:\\Users\\J\u{e1}n\\.claude-work", "work");
+        new.is_new = true;
+        let idle = Account::sample("C:\\Users\\J\u{e1}n\\.claude-old", "old");
+        a.accounts = vec![idle, new];
+        a.last_activity = vec![None, None];
+        // a new account (in config.json, no projects yet) is among the active ones at once, an idle one is not
+        let (active, inactive) = a.display_indexes(t);
+        assert_eq!((active, inactive), (vec![1], vec![0]));
+        let canvas = Canvas::new(a.width, a.height).unwrap();
+        a.draw_left(&canvas, t);
+        let headers: Vec<(Rect, usize)> = a.hits_left.iter().filter_map(|(o, k)| if let Hit::Header(i) = k { Some((*o, *i)) } else { None }).collect();
+        // the idle account in the collapsed list has a header too (the same right-click menu)
+        assert_eq!(headers.iter().map(|h| h.1).collect::<Vec<_>>(), [1, 0]);
+        let idle_r = headers[1].0;
+        assert_eq!(a.header_at(idle_r.x + idle_r.w / 2, idle_r.y + idle_r.h / 2), Some(0));
+        let (r, ui) = headers[0];
+        assert_eq!(ui, 1);
+        assert_eq!(a.header_at(r.x + r.w / 2, r.y + r.h / 2), Some(1));
+        assert_eq!(a.header_at(r.x + r.w / 2, a.height - 2), None);
+        assert_eq!(a.keyboard_header().map(|(i, _)| i), Some(1));
+        // a left click on the header does nothing
+        assert!(!a.click(r.x + r.w / 2, r.y + r.h / 2));
+        // scrolled so that the first header is partly under the fixed title: the title does not open its menu
+        a.height = 200;
+        a.left.offset = a.dp(40.0);
+        let canvas = Canvas::new(a.width, a.height).unwrap();
+        a.draw_left(&canvas, t);
+        assert_eq!(a.left.offset, a.dp(40.0), "the list can scroll that far");
+        assert_eq!(a.header_at(a.dp(40.0), a.dp(30.0)), None);
+        let head_h = a.dp(60.0);
+        assert!(a.keyboard_header().is_some_and(|(_, r)| r.y >= head_h));
+        assert_eq!(i18n::t(Lang::En, Key::NoSessionsYet), "No sessions yet. Open Claude Code and type /login.");
     }
 }

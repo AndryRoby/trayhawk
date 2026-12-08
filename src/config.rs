@@ -46,6 +46,8 @@ pub struct AccountConfig {
     pub auto_select: bool,
     /// Ascending sort key; on a tie the account with newer activity goes first.
     pub order: i64,
+    /// `order` is written in the file (with account_order "manual" an account without it goes last).
+    pub order_set: bool,
     /// The account is neither shown nor scanned.
     pub hidden: bool,
     /// Template of the key in the limits CSV; None = default_limits_key.
@@ -62,6 +64,7 @@ impl AccountConfig {
             watch: true,
             auto_select: true,
             order: 0,
+            order_set: false,
             hidden: false,
             limits_key: None,
         }
@@ -119,7 +122,19 @@ pub struct Config {
     pub title_pattern: Option<String>,
     pub limits_csv: Option<CsvConfig>,
     pub show_costs: bool,
+    /// The line "API-equivalent: … this month" under a subscription account (needs show_costs).
+    pub show_account_cost: bool,
+    /// How the accounts are ordered in the window ("account_order").
+    pub account_order: AccountOrder,
     pub notifications: Notifications,
+}
+
+/// "auto": by `order`, then by the last activity; "manual": by `order` only (set by dragging in the settings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AccountOrder {
+    #[default]
+    Auto,
+    Manual,
 }
 
 /// Which tray balloons are shown ("notifications" in config.json). All on by default.
@@ -151,6 +166,8 @@ impl Default for Config {
             title_pattern: None,
             limits_csv: None,
             show_costs: true,
+            show_account_cost: true,
+            account_order: AccountOrder::Auto,
             notifications: Notifications::default(),
         }
     }
@@ -231,6 +248,7 @@ pub fn parse_with(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Co
             ac.hidden = opt_bool(a, "hidden", &field("hidden"))?.unwrap_or(false);
             if let Some(o) = present(a, "order") {
                 ac.order = o.as_i64().ok_or_else(|| format!("{}: expected a whole number", field("order")))?;
+                ac.order_set = true;
             }
             ac.limits_key = opt_string(a, "limits_key", &field("limits_key"))?;
             c.accounts.push(ac);
@@ -285,6 +303,14 @@ pub fn parse_with(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         });
     }
     c.show_costs = opt_bool(&root, "show_costs", "show_costs")?.unwrap_or(true);
+    c.show_account_cost = opt_bool(&root, "show_account_cost", "show_account_cost")?.unwrap_or(true);
+    if let Some(v) = present(&root, "account_order") {
+        c.account_order = match v.s() {
+            Some("auto") => AccountOrder::Auto,
+            Some("manual") => AccountOrder::Manual,
+            _ => return Err("account_order: expected \"auto\" or \"manual\"".into()),
+        };
+    }
     if let Some(v) = present(&root, "notifications") {
         if !matches!(v, J::Obj(_)) {
             return Err("notifications: expected an object".into());
@@ -412,7 +438,7 @@ mod tests {
         assert_eq!(c.title_pattern.as_deref(), Some("Open the brief {file}"));
         assert_eq!(c.extra_dirs, vec![PathBuf::from(r"C:\Users\Alice\AppData\Local\claude-extra")]);
         assert!(c.limits_csv.is_none());
-        assert!(c.show_costs);
+        assert!(c.show_costs && c.show_account_cost);
 
         // empty object = defaults
         assert_eq!(parse_with(EMPTY, &env).unwrap(), Config::default());
@@ -431,6 +457,9 @@ mod tests {
         assert!(parse_with(r#"{"accounts":[{"path":"C:\\a","kind":"team"}]}"#, &env).is_err());
         assert!(parse_with(r#"{"language":"de"}"#, &env).is_err());
         assert!(parse_with(r#"{"show_costs":1}"#, &env).is_err());
+        assert!(parse_with(r#"{"show_account_cost":"no"}"#, &env).is_err());
+        let hidden = parse_with(r#"{"show_account_cost":false}"#, &env).unwrap();
+        assert!(!hidden.show_account_cost && hidden.show_costs, "only the account line goes, costs stay");
         // null is the same as a missing field; unknown fields are ignored
         let n =
             parse_with(r#"{"title_pattern":null,"default_name":null,"future_field":{"x":1},"accounts":[{"path":"C:/a/b/","monthly_budget_usd":null}]}"#, &env)
@@ -464,6 +493,25 @@ mod tests {
         std::fs::write(d.join("latin.json"), [b'{', 0xE9, b'}']).unwrap();
         assert!(load(&d.join("latin.json")).1.is_some());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn account_order_parse() {
+        assert_eq!(parse_with("{}", &env).unwrap().account_order, AccountOrder::Auto);
+        assert_eq!(parse_with(r#"{"account_order":"auto"}"#, &env).unwrap().account_order, AccountOrder::Auto);
+        assert_eq!(parse_with(r#"{"account_order":"manual"}"#, &env).unwrap().account_order, AccountOrder::Manual);
+        assert_eq!(parse_with(r#"{"account_order":null}"#, &env).unwrap().account_order, AccountOrder::Auto);
+        let e = parse_with(r#"{"account_order":"by name"}"#, &env).unwrap_err();
+        assert_eq!(e, "account_order: expected \"auto\" or \"manual\"");
+        assert!(parse_with(r#"{"account_order":1}"#, &env).is_err());
+    }
+
+    #[test]
+    fn order_set_flag() {
+        let c = parse_with(r#"{"accounts":[{"path":"C:\\a","order":0},{"path":"C:\\b"},{"path":"C:\\c","order":null}]}"#, &env).unwrap();
+        assert!(c.accounts[0].order_set && c.accounts[0].order == 0);
+        assert!(!c.accounts[1].order_set && c.accounts[1].order == 0);
+        assert!(!c.accounts[2].order_set, "null is the same as missing");
     }
 
     #[test]

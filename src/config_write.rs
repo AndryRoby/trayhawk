@@ -26,6 +26,15 @@ pub enum ConfigEdit {
         field: &'static str,
         value: J,
     },
+    /// Your own order (dragging in the settings): the accounts get `order` 10, 20, 30… in this order (a found folder
+    /// that is not in the file yet is added) and the root gets "account_order": "manual". Hidden accounts stay as they are.
+    SetOrder(Vec<PathBuf>),
+    /// Back to the automatic order: removes "account_order"; every account gets back the `order` kept in
+    /// `auto_order` by the first SetOrder (or loses `order`), and `auto_order` is removed.
+    ResetOrder,
+    /// Only in the manual order (read from the file as it is now): the account at the path gets `order` 10 more than the
+    /// largest `order` in the file, so it lands last. In the automatic order nothing changes.
+    AppendOrder(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +44,8 @@ pub enum WriteError {
     Io(String),
     /// The file read back did not give the change; the original was put back.
     Verify,
+    /// The file changed since it was read (by hand or another program); nothing was written.
+    Changed,
 }
 
 impl std::fmt::Display for WriteError {
@@ -43,6 +54,7 @@ impl std::fmt::Display for WriteError {
             WriteError::Invalid(e) => write!(f, "config.json is not valid, nothing was saved: {e}"),
             WriteError::Io(e) => write!(f, "config.json could not be saved: {e}"),
             WriteError::Verify => write!(f, "config.json did not read back as saved, the previous file was restored"),
+            WriteError::Changed => write!(f, "config.json changed outside TrayHawk, nothing was saved"),
         }
     }
 }
@@ -154,6 +166,70 @@ pub fn edit_text(text: &str, edit: &ConfigEdit) -> Result<String, WriteError> {
                 _ => {}
             }
         }
+        ConfigEdit::SetOrder(dirs) => {
+            if !obj.iter().any(|(x, _)| x == "accounts") {
+                obj.push(("accounts".into(), J::Arr(Vec::new())));
+            }
+            let manual = obj.iter().any(|(x, v)| x == "account_order" && matches!(v, J::Str(s) if s == "manual"));
+            let Some((_, J::Arr(list))) = obj.iter_mut().find(|(x, _)| x == "accounts") else {
+                return Err(WriteError::Invalid("accounts: expected an array".into()));
+            };
+            // on the first switch to the manual order, a hand-written `order` is kept in `auto_order`,
+            // so that Reset to automatic can bring it back
+            if !manual {
+                for a in list.iter_mut() {
+                    if let J::Obj(a) = a {
+                        let keep = a.iter().find(|(x, _)| x == "order").map(|(_, v)| v.clone());
+                        if let Some(v) = keep.filter(|v| !matches!(v, J::Null)) {
+                            if !a.iter().any(|(x, _)| x == "auto_order") {
+                                a.push(("auto_order".into(), v));
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, p) in dirs.iter().enumerate() {
+                let order = J::Num(((k + 1) * 10) as f64);
+                match list.iter_mut().find(|a| same_dir(a, p)) {
+                    Some(J::Obj(a)) => set(a, "order", order),
+                    Some(_) => {}
+                    None => list.push(J::Obj(vec![("path".into(), str_value(&p.to_string_lossy())), ("order".into(), order)])),
+                }
+            }
+            set(obj, "account_order", str_value("manual"));
+        }
+        ConfigEdit::AppendOrder(p) => {
+            let manual = obj.iter().any(|(x, v)| x == "account_order" && matches!(v, J::Str(s) if s == "manual"));
+            if let (true, Some((_, J::Arr(list)))) = (manual, obj.iter_mut().find(|(x, _)| x == "accounts")) {
+                let order_of = |a: &J| match a {
+                    J::Obj(a) => a.iter().find(|(x, _)| x == "order").and_then(|(_, v)| v.as_i64()),
+                    _ => None,
+                };
+                let max = list.iter().filter(|a| !same_dir(a, p)).filter_map(order_of).max().unwrap_or(0);
+                match list.iter_mut().find(|a| same_dir(a, p)) {
+                    Some(J::Obj(a)) => set(a, "order", J::Num((max + 10) as f64)),
+                    _ => return Err(WriteError::Invalid(format!("no account {} in config.json", p.display()))),
+                }
+            }
+        }
+        ConfigEdit::ResetOrder => {
+            let manual = obj.iter().any(|(x, v)| x == "account_order" && matches!(v, J::Str(s) if s == "manual"));
+            set(obj, "account_order", J::Null);
+            if let Some((_, J::Arr(list))) = obj.iter_mut().find(|(x, _)| x == "accounts") {
+                for a in list.iter_mut() {
+                    if let J::Obj(a) = a {
+                        // the hand-written order from before the first drag comes back; in the automatic
+                        // order (a second Reset) a hand-written `order` is not touched
+                        match a.iter().find(|(x, _)| x == "auto_order").map(|(_, v)| v.clone()) {
+                            Some(back) => set(a, "order", back),
+                            None if manual => set(a, "order", J::Null),
+                            None => {}
+                        }
+                        set(a, "auto_order", J::Null);
+                    }
+                }
+            }
+        }
     }
     let (unit, nl) = style(body);
     let out = format!("{bom}{}{nl}", json::write_pretty(&root, &unit, 0, nl));
@@ -179,12 +255,14 @@ pub fn config_text(c: &config::Config) -> String {
             }
             o.push(("watch".into(), J::Bool(a.watch)));
             o.push(("hidden".into(), J::Bool(a.hidden)));
-            o.push(("order".into(), J::Num(a.order as f64)));
+            if a.order_set || a.order != 0 {
+                o.push(("order".into(), J::Num(a.order as f64)));
+            }
             J::Obj(o)
         })
         .collect();
     let n = &c.notifications;
-    let root = J::Obj(vec![
+    let mut root = J::Obj(vec![
         (
             "language".into(),
             s(match c.language {
@@ -207,6 +285,11 @@ pub fn config_text(c: &config::Config) -> String {
         ),
         ("accounts".into(), J::Arr(accounts)),
     ]);
+    if c.account_order == config::AccountOrder::Manual {
+        if let J::Obj(o) = &mut root {
+            o.push(("account_order".into(), s("manual")));
+        }
+    }
     format!("{}\n", json::write_pretty(&root, "  ", 0, "\n"))
 }
 
@@ -250,8 +333,29 @@ pub fn apply(path: &Path, edit: &ConfigEdit) -> Result<(), WriteError> {
 
 /// Applies all edits in memory and writes the settings file once, so either all or none land.
 pub fn apply_all(path: &Path, edits: &[ConfigEdit]) -> Result<(), WriteError> {
-    #[cfg(test)]
-    test_guard(path);
+    apply_checked(path, None, edits)
+}
+
+/// Like `apply_all`, but only when the file still holds `expected` (a missing file counts as empty): a list built
+/// from an older copy never overwrites what was saved since. Compared right before the write, in one step.
+pub fn apply_all_if(path: &Path, expected: &[u8], edits: &[ConfigEdit]) -> Result<(), WriteError> {
+    apply_checked(path, Some(expected), edits)
+}
+
+/// The bytes of the settings file now (empty when it is missing or unreadable).
+pub fn current_bytes(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_default()
+}
+
+/// Everything `apply_all` checks before it writes (size, UTF-8, the edits, the result is valid), without writing: so a
+/// caller can find out that a save would fail before it starts something it cannot take back.
+pub fn check_all(path: &Path, edits: &[ConfigEdit]) -> Result<(), WriteError> {
+    prepare(path, None, edits).map(|_| ())
+}
+
+type Prepared = (Option<Vec<u8>>, String, config::Config);
+
+fn prepare(path: &Path, expected: Option<&[u8]>, edits: &[ConfigEdit]) -> Result<Prepared, WriteError> {
     let io = |e: std::io::Error| WriteError::Io(e.to_string());
     let original = match std::fs::metadata(path) {
         Ok(m) if m.len() > MAX_BYTES => return Err(WriteError::Invalid("larger than 4 MB".into())),
@@ -259,6 +363,9 @@ pub fn apply_all(path: &Path, edits: &[ConfigEdit]) -> Result<(), WriteError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(io(e)),
     };
+    if expected.is_some_and(|e| original.as_deref().unwrap_or_default() != e) {
+        return Err(WriteError::Changed);
+    }
     let text = match &original {
         Some(b) => String::from_utf8(b.clone()).map_err(|_| WriteError::Invalid("not UTF-8".into()))?,
         None => String::new(),
@@ -267,7 +374,15 @@ pub fn apply_all(path: &Path, edits: &[ConfigEdit]) -> Result<(), WriteError> {
     for edit in edits {
         new = edit_text(&new, edit)?;
     }
-    let expected = config::parse(&new).map_err(WriteError::Invalid)?;
+    let parsed = config::parse(&new).map_err(WriteError::Invalid)?;
+    Ok((original, new, parsed))
+}
+
+fn apply_checked(path: &Path, expected: Option<&[u8]>, edits: &[ConfigEdit]) -> Result<(), WriteError> {
+    #[cfg(test)]
+    test_guard(path);
+    let io = |e: std::io::Error| WriteError::Io(e.to_string());
+    let (original, new, expected) = prepare(path, expected, edits)?;
     let dir = path.parent().ok_or_else(|| WriteError::Io("no folder".into()))?;
     std::fs::create_dir_all(dir).map_err(io)?;
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "config.json".into());
@@ -370,11 +485,15 @@ mod tests {
         a.kind = AccountKind::Api;
         a.monthly_budget_usd = Some(50.0);
         a.order = 2;
+        a.order_set = true;
         c.accounts.push(a);
+        // an account without an order is written without one
+        c.accounts.push(config::AccountConfig::new(PathBuf::from("C:\\y")));
+        c.account_order = config::AccountOrder::Manual;
         c.notifications.started = false;
         let back = config::parse(&config_text(&c)).unwrap();
         assert_eq!(back.accounts, c.accounts);
-        assert_eq!((back.language, back.notifications), (c.language, c.notifications));
+        assert_eq!((back.language, back.notifications, back.account_order), (c.language, c.notifications, c.account_order));
     }
 
     #[test]
@@ -416,6 +535,23 @@ mod tests {
     }
 
     #[test]
+    fn apply_all_if_writes_only_onto_the_expected_file() {
+        let d = dir("if");
+        let p = d.join("config.json");
+        // a missing file counts as empty
+        assert_eq!(apply_all_if(&p, b"{}", &[ConfigEdit::Theme(ThemeSetting::Dark)]), Err(WriteError::Changed));
+        assert!(!p.exists());
+        apply_all_if(&p, b"", &[ConfigEdit::Theme(ThemeSetting::Dark)]).unwrap();
+        let read = current_bytes(&p);
+        apply(&p, &ConfigEdit::Language(LangSetting::Sk)).unwrap();
+        let outside = std::fs::read(&p).unwrap();
+        assert_eq!(apply_all_if(&p, &read, &[ConfigEdit::Theme(ThemeSetting::Light)]), Err(WriteError::Changed));
+        assert_eq!(std::fs::read(&p).unwrap(), outside);
+        apply_all_if(&p, &outside, &[ConfigEdit::Theme(ThemeSetting::Light)]).unwrap();
+        assert_eq!(config::load(&p).0.theme, ThemeSetting::Light);
+    }
+
+    #[test]
     fn apply_all_is_all_or_nothing_and_clears_stale_tmp() {
         let d = dir("all");
         let p = d.join("config.json");
@@ -447,5 +583,70 @@ mod tests {
         assert!(!c.show_costs && !c.notifications.waiting && c.language == LangSetting::Sk);
         assert!(t.contains("\"mine\""));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    const ORDER_TEXT: &str = "{\n    \"mine\": 1,\n    \"accounts\": [\n        {\"path\": \"C:\\\\a\", \"order\": 100, \"x\": true},\n        {\"path\": \"C:\\\\h\", \"hidden\": true, \"order\": 5},\n        {\"path\": \"C:\\\\b\"}\n    ],\n    \"theme\": \"dark\"\n}\n";
+
+    #[test]
+    fn set_order_writes_all_and_manual() {
+        let set = ConfigEdit::SetOrder(vec![PathBuf::from("C:\\b"), PathBuf::from("c:\\found\\"), PathBuf::from("C:/a")]);
+        let out = edit_text(ORDER_TEXT, &set).unwrap();
+        let c = config::parse(&out).unwrap();
+        assert_eq!(c.account_order, config::AccountOrder::Manual);
+        let get = |p: &str| c.accounts.iter().find(|a| a.path == Path::new(p)).unwrap_or_else(|| panic!("{p}"));
+        assert_eq!((get("C:\\b").order, get("c:\\found\\").order, get("C:\\a").order), (10, 20, 30));
+        assert!(get("C:\\b").order_set && get("c:\\found\\").order_set);
+        // the hidden account is unchanged
+        assert!(get("C:\\h").hidden && get("C:\\h").order == 5);
+        // unknown fields and the order of keys stay; the indentation of the file stays
+        assert!(out.contains("\"x\": true") && out.contains("\"mine\": 1"));
+        let (mine, accounts, theme, mode) = (out.find("\"mine\""), out.find("\"accounts\""), out.find("\"theme\""), out.find("\"account_order\""));
+        assert!(mine < accounts && accounts < theme && theme < mode, "{out}");
+        assert!(out.contains("\n    \"theme\""), "{out}");
+        assert_eq!(c.accounts.len(), 4, "the found folder is added once");
+        // the same order again changes nothing
+        assert_eq!(edit_text(&out, &set).unwrap(), out);
+    }
+
+    #[test]
+    fn reset_order_removes_orders_and_mode() {
+        let manual = edit_text(ORDER_TEXT, &ConfigEdit::SetOrder(vec![PathBuf::from("C:\\b"), PathBuf::from("C:\\a")])).unwrap();
+        let out = edit_text(&manual, &ConfigEdit::ResetOrder).unwrap();
+        let c = config::parse(&out).unwrap();
+        assert_eq!(c.account_order, config::AccountOrder::Auto);
+        let get = |p: &str| c.accounts.iter().find(|a| a.path == Path::new(p)).unwrap();
+        // the hand-written orders from before the drag come back, the others are gone
+        assert_eq!((get("C:\\a").order, get("C:\\h").order), (100, 5), "{out}");
+        assert!(!get("C:\\b").order_set && get("C:\\b").order == 0, "{out}");
+        assert!(!out.contains("account_order") && !out.contains("auto_order"), "{out}");
+        assert!(c.accounts.iter().any(|a| a.hidden), "the hidden account stays hidden");
+        assert!(out.contains("\"x\": true"));
+        // a second reset (automatic order already) changes nothing
+        assert_eq!(edit_text(&out, &ConfigEdit::ResetOrder).unwrap(), out);
+        // through the safe write: a backup is made
+        let d = dir("order");
+        let p = d.join("config.json");
+        std::fs::write(&p, ORDER_TEXT).unwrap();
+        apply(&p, &ConfigEdit::SetOrder(vec![PathBuf::from("C:\\b")])).unwrap();
+        assert_eq!(std::fs::read_to_string(p.with_file_name("config.json.bak")).unwrap(), ORDER_TEXT);
+        assert_eq!(config::load(&p).0.account_order, config::AccountOrder::Manual);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reset_order_brings_back_hand_written_order() {
+        let text = "{\"accounts\": [{\"path\": \"C:\\\\a\", \"order\": 100}, {\"path\": \"C:\\\\b\"}]}\n";
+        let (a, b) = (PathBuf::from("C:\\a"), PathBuf::from("C:\\b"));
+        let manual = edit_text(text, &ConfigEdit::SetOrder(vec![b.clone(), a.clone()])).unwrap();
+        // a second drag in the manual order does not touch the kept value
+        let again = edit_text(&manual, &ConfigEdit::SetOrder(vec![a.clone(), b.clone()])).unwrap();
+        assert!(again.contains("\"auto_order\": 100") && !again.contains("\"auto_order\": 10,"), "{again}");
+        assert_eq!(again.matches("auto_order").count(), 1, "{again}");
+        let out = edit_text(&again, &ConfigEdit::ResetOrder).unwrap();
+        let c = config::parse(&out).unwrap();
+        let get = |p: &PathBuf| c.accounts.iter().find(|x| &x.path == p).unwrap();
+        assert!(get(&a).order_set && get(&a).order == 100, "{out}");
+        assert!(!get(&b).order_set, "{out}");
+        assert!(!out.contains("auto_order") && !out.contains("account_order"), "{out}");
     }
 }

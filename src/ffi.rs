@@ -270,6 +270,7 @@ pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_SETCURSOR: u32 = 0x0020;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -311,6 +312,7 @@ pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 pub const IDC_ARROW: usize = 32512;
 pub const IDC_HAND: usize = 32649;
+pub const IDC_SIZENS: usize = 32645;
 
 pub const SRCCOPY: u32 = 0x00CC_0020;
 pub const DIB_RGB_COLORS: u32 = 0;
@@ -398,6 +400,14 @@ extern "system" {
 /// GetSystemMetrics: width of a large icon (window icon) and of a small one (title bar, taskbar, tray).
 pub const SM_CXICON: i32 = 11;
 pub const SM_CXSMICON: i32 = 49;
+
+/// Windows "Animation effects" (Settings, Accessibility, Visual effects); true when unknown.
+pub fn client_animations() -> bool {
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    let mut v: BOOL = 1;
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut v as *mut BOOL as *mut c_void, 0) };
+    ok == 0 || v != 0
+}
 
 /// Lines per wheel notch (Windows setting); -1 (WHEEL_PAGESCROLL) means a page, 3 when unknown.
 pub fn wheel_scroll_lines() -> i32 {
@@ -620,6 +630,17 @@ pub const MF_GRAYED: u32 = 1;
 pub const MF_CHECKED: u32 = 8;
 pub const MF_POPUP: u32 = 0x10;
 pub const MF_SEPARATOR: u32 = 0x800;
+/// Right click (or Shift+F10, then lParam is -1) in a window.
+pub const WM_CONTEXTMENU: u32 = 0x007B;
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn GetDC(h: HWND) -> HDC;
+    pub fn ReleaseDC(h: HWND, dc: HDC) -> i32;
+    pub fn ClientToScreen(h: HWND, p: *mut POINT) -> BOOL;
+    pub fn EndMenu() -> BOOL;
+}
+
 pub const TPM_RIGHTBUTTON: u32 = 2;
 pub const TPM_NONOTIFY: u32 = 0x80;
 pub const TPM_RETURNCMD: u32 = 0x100;
