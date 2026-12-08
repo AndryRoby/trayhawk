@@ -24,7 +24,7 @@ import zipfile
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 EXES = ["trayhawk.exe", "trayhawk-cli.exe"]
 INTRO = (
-    "Unpack the zip and run trayhawk.exe. The exe is not code signed yet: if SmartScreen stops it, click "
+    "Unpack the zip and run trayhawk.exe. The exe is not code signed: if SmartScreen stops it, click "
     '"More info", then "Run anyway". Check the download with Get-FileHash against SHA256SUMS. '
     "Not affiliated with Anthropic."
 )
