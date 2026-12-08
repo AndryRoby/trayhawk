@@ -45,7 +45,7 @@ A small native Windows tray app that shows all your Claude Code sessions and acc
 
 Download the zip from [Releases](https://github.com/AndryRoby/trayhawk/releases/latest), unpack it and run `trayhawk.exe`.
 
-The exe is not code signed yet, so Windows SmartScreen may stop it once. Click "More info", then "Run anyway".
+The exe is not code signed, so Windows SmartScreen may stop it once. Click "More info", then "Run anyway".
 
 The zip also holds `trayhawk-cli.exe`, the console twin used for the status line, the hooks and the commands below. Keep
 the two files together. A second start of `trayhawk.exe` only brings the running window to the front. There is no winget
@@ -232,7 +232,7 @@ never reads `.credentials.json` or any token. Details of everything it reads and
 - When a path has a space and the drive has no 8.3 short names, the status line is written for the shell Claude Code uses
   at that moment. If you install or remove Git for Windows after turning limits on, turn them off and on again.
 - The tray balloon is shown without an app identity, so on some systems it may not appear.
-- The exe is not code signed yet.
+- The exe is not code signed.
 - Prices are built in (checked 8 December 2026). A model released later shows its tokens without a price until a new TrayHawk version.
 
 ## FAQ
