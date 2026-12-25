@@ -13,6 +13,8 @@ network calls and never reads a token. Windows 10 and 11, x64, MIT license.
 All pictures show made-up demo data. `trayhawk.exe --demo` shows the same data on your PC and reads nothing of yours. To end
 it, right-click its tray icon and pick **Quit**.
 
+> **Like it?** TrayHawk is free and open source. If it saves you some time, you can [buy us a coffee on Ko-fi](https://ko-fi.com/arling).
+
 ## What you see
 
 **A session waits for you.** An orange dot and "waiting for approval", or a blue dot and "waiting for your reply", next
