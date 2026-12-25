@@ -3,7 +3,7 @@
 // at once into config.json through crate::config_write (one edit on the file as it is on disk); the main window reloads
 // the file by its change time. In the demo the edits only change a copy in memory. Layout and hit testing are in
 // crate::settings_model; this file only draws and handles messages.
-use crate::config::{self, AccountKind, AccountOrder, Config, LangSetting, ThemeSetting};
+use crate::config::{self, AccountKind, AccountOrder, Config, LangSetting, LimitsDetail, ThemeSetting, TrayIcon};
 use crate::config_write::{self, ConfigEdit};
 use crate::draw::{self, Canvas, Font, Rect, Theme};
 use crate::ffi::*;
@@ -18,7 +18,6 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 const CLASS: &str = "TrayHawkSettings";
-const WM_CLOSE: u32 = 0x0010;
 const WS_SETTINGS: u32 = 0x00C0_0000 | 0x0008_0000 | 0x0002_0000; // caption, system menu, minimize box
 const ICON_CHECK: &str = "\u{E73E}";
 const ICON_REMOVE: &str = "\u{E711}";
@@ -123,6 +122,9 @@ struct Win {
     shift_anim: Option<ShiftAnim>,
     /// The bytes of config.json the rows were built from (None: no file or the demo); a save checks them first.
     loaded: Option<Vec<u8>>,
+    /// The subscription accounts the usage icon can show: (name, limits key), from the main window (without it the
+    /// subscription rows, by name).
+    usage: Vec<(String, String)>,
 }
 
 /// The other cards moving aside while a card is dragged.
@@ -217,6 +219,7 @@ impl Win {
             add_error: None,
             shift_anim: None,
             loaded: None,
+            usage: Vec::new(),
         };
         w.reload();
         w
@@ -301,6 +304,17 @@ impl Win {
         }
         self.rows = rows;
         self.sort_rows();
+        self.usage = crate::window::usage_accounts()
+            .unwrap_or_else(|| self.rows.iter().filter(|r| r.kind == AccountKind::Subscription).map(|r| (r.shown.clone(), r.shown.clone())).collect());
+    }
+
+    /// The chosen "Number shows" choice: 0 = the highest week, k = the k-th usage account (by its limits key, then its
+    /// name, any case, as crate::pace::pick_usage_account); None when the setting names no listed account.
+    fn usage_choice(&self) -> Option<usize> {
+        let Some(s) = self.config.tray_usage_account.as_deref() else { return Some(0) };
+        let s = s.to_lowercase();
+        let by = |key: bool| self.usage.iter().position(|(n, k)| (if key { k } else { n }).to_lowercase() == s);
+        by(true).or_else(|| by(false)).map(|i| i + 1)
     }
 
     fn manual(&self) -> bool {
@@ -449,8 +463,15 @@ impl Win {
 
     fn relayout(&mut self, width: i32, height: i32) {
         let kinds: Vec<AccountKind> = self.rows.iter().map(|r| r.kind).collect();
-        let mut l = model::layout_with(&kinds, width, self.ctx.scale, self.error.is_some() || self.demo_text.is_some(), self.manual(), self.adding);
+        let error = self.error.is_some() || self.demo_text.is_some();
+        let mut l = model::layout_all(&kinds, self.usage.len(), width, self.ctx.scale, error, self.manual(), self.adding);
         self.view_h = height;
+        // the error row comes or goes above a scrolled view: what is under the mouse stays there
+        let had = self.layout.labels.iter().any(|(_, x)| *x == Label::Error);
+        if self.scroll > 0 && had != error {
+            let row = self.dp(model::ERROR_ROW_DP);
+            self.scroll += if error { row } else { -row };
+        }
         self.scroll = self.scroll.clamp(0, (l.height - height).max(0));
         for (r, _) in l.controls.iter_mut() {
             r.y -= self.scroll;
@@ -459,6 +480,24 @@ impl Win {
             r.y -= self.scroll;
         }
         self.layout = l;
+    }
+
+    /// Height of the bar that repeats the error at the top edge while its own row is scrolled out of view (0: no bar).
+    fn error_bar_h(&self) -> i32 {
+        let row_hidden = self.layout.labels.iter().any(|(r, l)| *l == Label::Error && r.y < 0);
+        if self.error.is_some() && row_hidden {
+            self.dp(model::ERROR_BAR_DP)
+        } else {
+            0
+        }
+    }
+
+    /// The control under the mouse; nothing under the error bar.
+    fn hit(&self, x: i32, y: i32) -> Option<Ctl> {
+        if y < self.error_bar_h() {
+            return None;
+        }
+        self.layout.hit(x, y)
     }
 
     /// The edits for a field of a row (a found folder is first added to config.json).
@@ -606,7 +645,7 @@ impl Win {
     }
 
     fn click(&mut self, x: i32, y: i32) -> Action {
-        let hit = self.layout.hit(x, y);
+        let hit = self.hit(x, y);
         if self.focus.is_some() && hit != self.focus {
             // a click elsewhere ends editing: a changed name or budget is saved by this click
             let a = self.commit();
@@ -671,6 +710,12 @@ impl Win {
                 Action::Edit(vec![ConfigEdit::Notification(model::NOTIFY_KEYS[k], !on)])
             }
             Ctl::Startup if self.demo_text.is_none() => Action::Startup(!self.startup),
+            Ctl::TrayIcon(i) if i != self.config.tray_icon => Action::Edit(vec![ConfigEdit::TrayIcon(i)]),
+            Ctl::UsageAccount(k) if Some(k) != self.usage_choice() => {
+                let name = if k == 0 { None } else { self.usage.get(k - 1).map(|(_, key)| key.clone()) };
+                Action::Edit(vec![ConfigEdit::TrayUsageAccount(name)])
+            }
+            Ctl::Detail(d) if d != self.config.limits_detail => Action::Edit(vec![ConfigEdit::LimitsDetail(d)]),
             Ctl::OpenConfig => Action::OpenConfig,
             _ => Action::None,
         }
@@ -744,7 +789,7 @@ impl Win {
     fn save(&mut self, edits: &[ConfigEdit]) {
         let result = match (&mut self.demo_text, &self.ctx.path) {
             (Some(t), _) => edits.iter().try_fold(t.clone(), |acc, e| config_write::edit_text(&acc, e)).map(|n| *t = n),
-            // only onto the file the rows were built from (AGENTS.md 12a): an older copy never overwrites a newer file
+            // only onto the file the rows were built from: an older copy never overwrites a newer file
             (None, Some(p)) => match &self.loaded {
                 Some(b) => config_write::apply_all_if(p, b, edits),
                 None => config_write::apply_all(p, edits),
@@ -831,9 +876,26 @@ impl Win {
                 Label::RowStartup => {
                     p.text(&f.text, th.text, i18n::tr(Key::SetStartup), r, left);
                 }
-                Label::SavedNote => {
+                Label::SectionUsage => {
+                    p.text(&f.bold, th.text, i18n::tr(Key::SetUsage), r, left);
+                }
+                Label::UsageHint => {
+                    p.text(&f.small, th.muted, i18n::tr(Key::SetUsageHint), r, left);
+                }
+                Label::RowTrayIcon => {
+                    p.text(&f.text, th.text, i18n::tr(Key::SetTrayIcon), r, left);
+                }
+                Label::RowUsageAccount => {
+                    p.text(&f.text, th.text, i18n::tr(Key::SetUsageAccount), r, left);
+                }
+                Label::RowDetail => {
+                    p.text(&f.text, th.text, i18n::tr(Key::SetDetail), r, left);
+                }
+                // not next to an error: the last change may be the one that was not saved
+                Label::SavedNote if self.error.is_none() => {
                     p.text(&f.small, th.muted, i18n::tr(Key::SetSaved), r, left);
                 }
+                Label::SavedNote => {}
                 Label::AddPanel => {
                     p.round_rect(r, radius, th.panel);
                     p.round_rect_outline(r, radius, line * 2.0, th.accent);
@@ -886,13 +948,15 @@ impl Win {
             }
         };
         let segment = |r: Rect, on: bool, text: &str| {
+            // the text keeps a margin, so a long account name ends with … inside the rounded edge
+            let inner = Rect { x: r.x + self.dp(8.0), w: r.w - self.dp(16.0), ..r };
             if on {
                 p.round_rect(r, radius, th.accent);
-                p.text(&f.text, draw::text_on(th.accent), text, r, center);
+                p.text(&f.text, draw::text_on(th.accent), text, inner, center);
             } else {
                 p.round_rect(r, radius, th.panel);
                 p.round_rect_outline(r, radius, self.ctx.scale.max(1.0), th.line);
-                p.text(&f.text, th.text, text, r, center);
+                p.text(&f.text, th.text, text, inner, center);
             }
         };
         let check = |r: Rect, on: bool, text: &str, enabled: bool| {
@@ -981,6 +1045,18 @@ impl Win {
                 check(r, [n.waiting, n.started, n.finished][k], i18n::tr(key), true);
             }
             Ctl::Startup => check(r, self.startup, i18n::tr(Key::SetStartupText), !demo),
+            Ctl::TrayIcon(i) => {
+                let key = if i == TrayIcon::Usage { Key::SetTrayUsage } else { Key::SetTrayLogo };
+                segment(r, self.config.tray_icon == i, i18n::tr(key));
+            }
+            Ctl::UsageAccount(k) => {
+                let text = if k == 0 { i18n::tr(Key::SetUsageHighest) } else { self.usage.get(k - 1).map(|(n, _)| n.as_str()).unwrap_or("") };
+                segment(r, self.usage_choice() == Some(k), text);
+            }
+            Ctl::Detail(d) => {
+                let key = if d == LimitsDetail::Full { Key::SetDetailFull } else { Key::SetDetailCompact };
+                segment(r, self.config.limits_detail == d, i18n::tr(key));
+            }
             Ctl::OpenConfig => button(r, i18n::tr(Key::SetOpenConfig), !demo),
         };
         // a dragged card is lifted: the other cards move aside, a dashed outline shows the place it lands in, the card
@@ -1044,6 +1120,15 @@ impl Win {
                     control(moved(r), *c);
                 }
             }
+        }
+        // the error over the top edge while its row is scrolled away: a click far down never fails without a word
+        let bar = self.error_bar_h();
+        if let Some(e) = self.error.as_deref().filter(|_| bar > 0) {
+            p.fill(Rect { x: 0, y: 0, w: p.w, h: bar }, th.panel);
+            let edge = (line * 2.0).round() as i32;
+            p.fill(Rect { x: 0, y: bar - edge, w: p.w, h: edge }, th.error);
+            let pad = self.dp(24.0);
+            p.text(&f.small, th.error, e, Rect { x: pad, y: 0, w: p.w - 2 * pad, h: bar - edge }, left);
         }
         // more than fits: a thin bar on the right shows where the view is (the wheel and the arrows scroll)
         let page = self.layout.height;
@@ -1299,13 +1384,18 @@ pub fn open(ctx: Context) {
         if h == 0 {
             return;
         }
-        let scale = GetDpiForWindow(h).max(96) as f32 / 96.0;
+        let scale = crate::window::scale_of(h);
         let win = Win::new(h, Context { scale, ..ctx });
         let dark = win.theme().dark;
         WIN.with(|w| *w.borrow_mut() = Some(win));
         crate::window::dark_frame(h, dark);
         let mut wr = RECT::default();
         GetWindowRect(h, &mut wr);
+        if crate::window::snapshot_off_screen() {
+            fit(h, scale, wr.left.min(-12_000), wr.top);
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            return;
+        }
         fit(h, scale, wr.left, wr.top);
         ShowWindow(h, SW_SHOW);
         SetForegroundWindow(h);
@@ -1352,7 +1442,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     let edge = model::autoscroll(y, ch, w.dp(32.0), w.dp(12.0)) != 0;
                     (active, active && edge, track)
                 } else {
-                    let g = match w.layout.hit(x, y) {
+                    let g = match w.hit(x, y) {
                         Some(Ctl::AccGrip(i)) => Some(i),
                         _ => None,
                     };
@@ -1441,7 +1531,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let mut pt = POINT::default();
             GetCursorPos(&mut pt);
             ScreenToClient(h, &mut pt);
-            let grip = with_win(|w| w.drag.is_some() || matches!(w.layout.hit(pt.x, pt.y), Some(Ctl::AccGrip(_)))) == Some(true);
+            let grip = with_win(|w| w.drag.is_some() || matches!(w.hit(pt.x, pt.y), Some(Ctl::AccGrip(_)))) == Some(true);
             SetCursor(LoadCursorW(0, if grip { IDC_SIZENS } else { IDC_ARROW } as *const u16));
             1
         }
@@ -1532,6 +1622,20 @@ pub fn snapshot_drag(from: usize, slot: usize) {
 }
 
 /// Test snapshot (--snapshot-add-account text): the Add account panel open with `text` typed in its field.
+/// Test snapshot (--snapshot-settings with --snapshot-scroll): the page scrolled to `percent` of its scroll range.
+pub fn snapshot_scroll(percent: i32) {
+    with_win(|w| {
+        let (cw, ch) = unsafe { client_size(w.hwnd) };
+        w.relayout(cw, ch);
+        let max = w.layout.height - ch;
+        w.scroll = (max.max(0) as i64 * percent.clamp(0, 100) as i64 / 100) as i32;
+        w.relayout(cw, ch);
+    });
+    if let Some(h) = hwnd() {
+        unsafe { InvalidateRect(h, null(), 0) };
+    }
+}
+
 pub fn snapshot_add_account(text: &str) {
     with_win(|w| {
         w.open_add();
@@ -1647,6 +1751,105 @@ mod tests {
         run(&mut w, a);
         assert!(w.rows.is_empty());
         assert!(config::load(&path).0.accounts[0].hidden);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_choices_save_and_scroll_into_view() {
+        let (dir, path, dirs, mut w) = three("usage");
+        // c is an API account: it is no choice for the usage icon
+        let a = click(&mut w, Ctl::AccKind(2, AccountKind::Api));
+        run(&mut w, a);
+        let names: Vec<String> = w.usage.iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names, vec![".claude-a".to_string(), ".claude-b".to_string()], "{:?}", w.error);
+        assert_eq!(w.usage_choice(), Some(0), "nothing set: the highest week");
+        // tray icon, whose week, header detail: saved into config.json, a second click on the same choice saves nothing
+        for (c, check) in [(Ctl::TrayIcon(TrayIcon::Usage), 0), (Ctl::UsageAccount(2), 1), (Ctl::Detail(LimitsDetail::Full), 2)] {
+            let a = click(&mut w, c);
+            assert!(matches!(&a, Action::Edit(_)), "{c:?}");
+            run(&mut w, a);
+            assert!(matches!(click(&mut w, c), Action::None), "{c:?} again");
+            let (cfg, err) = config::load(&path);
+            assert_eq!(err, None);
+            match check {
+                0 => assert_eq!(cfg.tray_icon, TrayIcon::Usage),
+                1 => assert_eq!(cfg.tray_usage_account.as_deref(), Some(".claude-b")),
+                _ => assert_eq!(cfg.limits_detail, LimitsDetail::Full),
+            }
+        }
+        assert_eq!(w.usage_choice(), Some(2));
+        // back to the highest week and the logo: the keys go away again
+        for c in [Ctl::UsageAccount(0), Ctl::TrayIcon(TrayIcon::Logo), Ctl::Detail(LimitsDetail::Compact)] {
+            let a = click(&mut w, c);
+            run(&mut w, a);
+        }
+        let (cfg, _) = config::load(&path);
+        assert_eq!((cfg.tray_icon, cfg.tray_usage_account, cfg.limits_detail), (TrayIcon::Logo, None, LimitsDetail::Compact));
+        // a name nobody has: no choice is shown as chosen
+        w.config.tray_usage_account = Some("nobody".into());
+        assert_eq!(w.usage_choice(), None);
+        // at the window size of every scale the usage rows lie below the fold and scrolling brings all of them into view
+        for scale in [1.0f32, 1.5, 2.0] {
+            w.ctx.scale = scale;
+            let (cw, ch) = ((model::WIDTH_DP * scale) as i32, (model::HEIGHT_DP * scale) as i32);
+            w.scroll = 0;
+            w.relayout(cw, ch);
+            assert!(w.layout.height > ch, "scale {scale}: the page scrolls");
+            assert!(w.layout.rect(Ctl::Detail(LimitsDetail::Full)).unwrap().y >= ch, "scale {scale}: below the fold at first");
+            w.scroll = i32::MAX / 2;
+            w.relayout(cw, ch);
+            let page = model::layout_all(&[AccountKind::Subscription, AccountKind::Subscription, AccountKind::Api], 2, cw, scale, false, false, false);
+            assert_eq!(w.scroll, page.height - ch, "scale {scale}: scrolled to the end, not past it");
+            let wanted = [Ctl::TrayIcon(TrayIcon::Logo), Ctl::TrayIcon(TrayIcon::Usage), Ctl::UsageAccount(0), Ctl::UsageAccount(1), Ctl::UsageAccount(2)];
+            for c in wanted.into_iter().chain([Ctl::Detail(LimitsDetail::Compact), Ctl::Detail(LimitsDetail::Full), Ctl::OpenConfig]) {
+                let r = w.layout.rect(c).unwrap();
+                assert!(r.y >= 0 && r.y + r.h <= ch && r.x >= 0 && r.x + r.w <= cw, "scale {scale}: {c:?} {r:?} in view");
+                assert_eq!(w.layout.hit(r.x + r.w / 2, r.y + r.h / 2), Some(c), "scale {scale}");
+            }
+            assert!(w.layout.rect(Ctl::UsageAccount(3)).is_none());
+        }
+        // drawn in both languages without a panic (the texts are in i18n.rs)
+        let canvas = Canvas::new(1080, 990).unwrap();
+        for l in [crate::i18n::Lang::En, crate::i18n::Lang::Sk] {
+            assert!(!crate::i18n::t(l, Key::SetUsageHighest).is_empty() && !crate::i18n::t(l, Key::SetTrayUsage).is_empty());
+            w.draw(&canvas, &Theme::new(true, None));
+        }
+        let _ = (dirs, std::fs::remove_dir_all(&dir));
+    }
+
+    /// A failed save far down the page: the error is on the screen, the page does not jump, nothing under the bar is
+    /// clicked, and the next good save takes the bar away.
+    #[test]
+    fn a_failed_save_is_seen_on_a_scrolled_page() {
+        let (dir, path, dirs, mut w) = three("error-bar");
+        let (cw, ch) = ((model::WIDTH_DP * 1.5) as i32, (model::HEIGHT_DP * 1.5) as i32);
+        w.scroll = i32::MAX / 2;
+        w.relayout(cw, ch);
+        let choice = w.layout.rect(Ctl::TrayIcon(TrayIcon::Usage)).unwrap();
+        assert_eq!(w.error_bar_h(), 0);
+        // config.json changes outside between the click and the save
+        let Action::Edit(edits) = click(&mut w, Ctl::TrayIcon(TrayIcon::Usage)) else { panic!("a new choice saves") };
+        config_write::apply(&path, &ConfigEdit::SetOrder(vec![dirs[2].clone(), dirs[0].clone(), dirs[1].clone()])).unwrap();
+        w.save(&edits);
+        w.relayout(cw, ch);
+        assert_eq!(w.error.as_deref(), Some(i18n::tr(Key::SetChangedOutside)));
+        let error_row = w.layout.labels.iter().find(|(_, l)| *l == Label::Error).unwrap().0;
+        assert!(error_row.y < 0, "its own row is out of view");
+        let bar = w.error_bar_h();
+        assert_eq!(bar, w.dp(model::ERROR_BAR_DP));
+        assert_eq!(w.layout.rect(Ctl::TrayIcon(TrayIcon::Usage)), Some(choice), "the choice stays under the mouse");
+        assert!((0..cw).all(|x| w.hit(x, bar - 1).is_none()));
+        // drawn: the line of the bar in the error colour, across the whole window
+        let th = Theme::new(false, None);
+        let canvas = Canvas::new(cw, ch).unwrap();
+        w.draw(&canvas, &th);
+        // the same click again saves on the new file and the bar goes
+        let Action::Edit(edits) = click(&mut w, Ctl::TrayIcon(TrayIcon::Usage)) else { panic!("still a new choice") };
+        w.save(&edits);
+        w.relayout(cw, ch);
+        assert_eq!((w.error.as_deref(), w.error_bar_h()), (None, 0));
+        assert_eq!(config::load(&path).0.tray_icon, TrayIcon::Usage);
+        assert_eq!(w.layout.rect(Ctl::TrayIcon(TrayIcon::Usage)), Some(choice));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,21 +1,25 @@
 // The TrayHawk window (Win32 without crates).
 // Left: accounts with their usage limits (5 hours and 7 days) and their sessions of the last 3 days. Right: the live timeline of the selected session.
-// Files are checked once per second, drawing happens only on change. Read only, nothing is written.
+// Files are checked once per second, drawing happens only on change. The only file written is the own history of the
+// limits (<data>\limits\history-<fingerprint>.csv, crate::history), so the pace and forecast survive a restart.
 use crate::accounts::{display_order, find_accounts, EmailCache};
-use crate::config::{self, Config, ThemeSetting};
+use crate::config::{self, Config, LimitsDetail, ThemeSetting, TrayIcon};
 use crate::costs::{self, CostReport, CostWorker, Summary};
 use crate::data::*;
 use crate::draw::{self, *};
 use crate::ffi::*;
+use crate::history::{self, OwnHistory};
 use crate::hooks::{self, EventLog, Wait};
 use crate::i18n::{self, Key, Lang};
 use crate::limits::{self, LimitWindow, Limits, StatusFile};
+use crate::pace::{self, History, IconColor, WindowPace};
+use crate::refresh::{self, RefreshError};
 use crate::scrollbar::{self, BarState, Metrics, ScrollState};
 use crate::search::{self, EditKey, Search, SearchWorker};
 use crate::setup;
 use crate::thumbnails::{self, Decoder, Request, ThumbCache};
 use crate::tray_menu::{self, MenuCmd, MenuItem};
-use crate::tray_toggle::{Action as TrayAction, TrayToggle};
+use crate::tray_toggle::{self, Action as TrayAction, OnClose, TrayToggle};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -42,13 +46,26 @@ const WM_THUMBNAIL: u32 = WM_APP + 2;
 const WM_COSTS: u32 = WM_APP + 3;
 /// The search worker found sessions or finished (window message).
 const WM_SEARCH: u32 = WM_APP + 4;
+/// "Refresh limits now" ended (its thread posts this; the result waits in App::refresh_rx).
+const WM_REFRESH: u32 = WM_APP + 5;
 const HTCLIENT: u32 = 1;
 const DT_EDITCONTROL: u32 = 0x2000;
 const DT_EXPANDTABS: u32 = 0x0040;
 /// Opened in the browser by a click on the "limits off" hint (the app itself never uses the network).
 const LIMITS_DOCS_URL: &str = "https://github.com/AndryRoby/trayhawk/blob/main/docs/limits.md";
-/// A limit value older than this is drawn faint.
-const LIMIT_STALE_S: i64 = 6 * 3600;
+
+/// Hidden test switch --snapshot-scale: the scale a snapshot is drawn at instead of the scale of the screen.
+static SNAPSHOT_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+
+/// A picture at its own scale: the windows open left of the screen and cover nothing on it.
+pub fn snapshot_off_screen() -> bool {
+    SNAPSHOT_SCALE.get().is_some()
+}
+
+/// The scale of a window: of its screen, or the one set for a snapshot.
+pub fn scale_of(h: HWND) -> f32 {
+    SNAPSHOT_SCALE.get().copied().unwrap_or(unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0)
+}
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -123,6 +140,8 @@ pub struct Options {
     pub snapshot: Option<PathBuf>,
     pub width: i32,
     pub height: i32,
+    /// Test window: drawn at this scale instead of the scale of the screen.
+    pub snapshot_scale: Option<f32>,
     pub dark: Option<bool>,
     /// Test window: select the session whose title contains this text.
     pub session: Option<String>,
@@ -155,6 +174,10 @@ pub struct Options {
     pub add_account: Option<String>,
     /// Test snapshot only: the menu on the first account header, open.
     pub header_menu: bool,
+    /// Test snapshot only: the tray menu open over the window, and the tray tip text in `<snapshot>.tip.txt`.
+    pub tray_menu: bool,
+    /// Test snapshot only: "Refresh limits now" runs (it never ends; nothing is started).
+    pub refreshing: bool,
 }
 
 /// The class of the interactive demo: it never meets a running TrayHawk.
@@ -231,6 +254,22 @@ struct App {
     /// Limits from the CSV log of the settings by account key, and the status line files of the data folder.
     csv_limits: HashMap<String, Limits>,
     status_files: HashMap<String, StatusFile>,
+    /// The history of every account key in the limits CSV, the own history of the status line files (written to
+    /// <data>\limits\history-<fingerprint>.csv), and the pace and forecast of each subscription account by account id.
+    /// `pace_key` holds what they were computed from, so they are computed again only when that changes.
+    csv_history: HashMap<String, History>,
+    own_history: OwnHistory,
+    own_version: u64,
+    paces: HashMap<String, Vec<WindowPace>>,
+    pace_key: u64,
+    /// The usage tray icon now (number, colour, size; None with the logo) and its handle (0 = the logo).
+    usage_icon: Option<(Option<String>, IconColor, i32)>,
+    usage_hicon: HICON,
+    /// The tray tooltip as last set.
+    tip: String,
+    /// "Refresh limits now": the result of the running command (Some while it runs) and the error of the last one.
+    refresh_rx: Option<std::sync::mpsc::Receiver<Result<bool, RefreshError>>>,
+    refresh_error: Option<String>,
     /// TRAYHAWK_DATA_DIR, otherwise %LOCALAPPDATA%\TrayHawk (read once at start).
     data_dir: Option<PathBuf>,
     scanner: Scanner,
@@ -261,6 +300,8 @@ struct App {
     snapshot_settings_hover: bool,
     /// Test snapshot: the menu on the first account header instead of the window alone (--snapshot-header-menu).
     snapshot_header_menu: bool,
+    /// Test snapshot: the tray menu and the tray tip text (--snapshot-tray-menu).
+    snapshot_tray_menu: bool,
     /// Test snapshot: scrollbar look and scroll position in percent of the maximum (--snapshot-scrollbar, --snapshot-scroll).
     snapshot_bar: Option<BarState>,
     snapshot_scroll: Option<i32>,
@@ -384,6 +425,90 @@ fn tip_text(waiting: usize) -> String {
     }
 }
 
+/// Room for the account lines under an optional first line ("TrayHawk: 2 waiting" and its line break), in UTF-16 units:
+/// the accounts are shortened against this, so that the first line is counted before anything is cut.
+fn tip_room(first: Option<&str>) -> usize {
+    pace::TOOLTIP_MAX.saturating_sub(first.map_or(0, |f| f.encode_utf16().count() + 1))
+}
+
+/// The tray tip with an optional first line ("TrayHawk: 2 waiting") above the accounts (already fitted to
+/// `tip_room`), at most pace::TOOLTIP_MAX UTF-16 units (szTip holds no more); a longer text is cut at whole lines or
+/// words (pace::cut_tip), never inside a word.
+fn fit_tip(first: Option<String>, accounts: &str) -> String {
+    let all = match first {
+        Some(f) => format!("{f}\n{accounts}"),
+        None => accounts.to_string(),
+    };
+    pace::cut_tip(&all)
+}
+
+/// Greedy word wrap for the account header: lines of at most `width` pixels by `measure`, split at spaces; a unit
+/// ("%", "pp/h", "b/h", "h", "min", "d") stays with its number, and a day, date and time ("Wed 9 Dec 19:48",
+/// "st 9. 12. 19:57") stay on one line, an estimate "(~97 %)" with the word before it; a single word wider than the line
+/// stays whole (it is drawn with an ellipsis).
+fn wrap_text(text: &str, width: i32, measure: &dyn Fn(&str) -> i32) -> Vec<String> {
+    const UNITS: [&str; 6] = ["%", "pp/h", "b/h", "h", "min", "d"];
+    const WEEKDAYS: [&str; 14] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "po", "ut", "st", "\u{161}t", "pi", "so", "ne"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    // "9." of a Slovak date
+    let day_dot = |p: &str| p.len() >= 2 && p.ends_with('.') && digits(&p[..p.len() - 1]);
+    // "19:57" with what follows it ("19:57," "19:57)")
+    let time = |p: &str| {
+        let core = p.trim_end_matches([',', '.', ')', ';']);
+        core.split_once(':').is_some_and(|(h, m)| (1..=2).contains(&h.len()) && digits(h) && m.len() == 2 && digits(m))
+    };
+    let mut words: Vec<String> = Vec::new();
+    for w in text.split(' ').filter(|w| !w.is_empty()) {
+        let unit = UNITS.iter().any(|u| w.trim_end_matches([',', '.', ')']) == *u);
+        let digit_first = w.bytes().next().is_some_and(|b| b.is_ascii_digit());
+        let month_name = MONTHS.contains(&w.trim_end_matches([',', '.']));
+        let join = match words.last() {
+            None => false,
+            Some(prev) => {
+                let last = prev.rsplit(' ').next().unwrap_or(prev);
+                (unit && last.chars().last().is_some_and(|c| c.is_ascii_digit()))
+                    || (digit_first && w.ends_with('.') && day_dot(last))
+                    || (digit_first && WEEKDAYS.contains(&last))
+                    // a duration stays whole ("17 h 19 min", "1 d 4 h")
+                    || (digit_first && ["h", "d"].contains(&last))
+                    || (month_name && digits(last))
+                    || time(w)
+                    // the estimate in brackets stays with the word before it ("resetu (~97 %)"), never alone on a line
+                    || w.starts_with("(~")
+                    // a one-letter Slovak preposition never ends a line ("v st 9. 12.")
+                    || ["v", "k", "s", "z", "o", "u", "a", "i"].contains(&last)
+            }
+        };
+        match words.last_mut() {
+            Some(prev) if join => *prev = format!("{prev} {w}"),
+            _ => words.push(w.to_string()),
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in &words {
+        let tried = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if line.is_empty() || measure(&tried) <= width {
+            line = tried;
+        } else {
+            lines.push(std::mem::replace(&mut line, word.to_string()));
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.usage_hicon != 0 {
+            unsafe { DestroyIcon(self.usage_hicon) };
+        }
+    }
+}
+
 impl App {
     /// Sets the language of all texts from --lang or the settings (auto = the Windows display language).
     fn apply_language(&self) {
@@ -437,6 +562,16 @@ impl App {
             csv_mtime: None,
             csv_limits: HashMap::new(),
             status_files: HashMap::new(),
+            csv_history: HashMap::new(),
+            own_history: OwnHistory::default(),
+            own_version: 0,
+            paces: HashMap::new(),
+            pace_key: 0,
+            usage_icon: None,
+            usage_hicon: 0,
+            tip: APP_NAME.to_string(),
+            refresh_rx: None,
+            refresh_error: None,
             data_dir: match &v.demo {
                 Some(d) => Some(d.data.clone()),
                 None => limits::data_dir(),
@@ -464,6 +599,7 @@ impl App {
             settings_tip: v.settings_hover,
             snapshot_settings_hover: v.settings_hover,
             snapshot_header_menu: false,
+            snapshot_tray_menu: false,
             snapshot_bar: v.scrollbar,
             snapshot_scroll: v.scroll.map(|p| p.clamp(0, 100)),
             canvas: None,
@@ -759,24 +895,23 @@ impl App {
         self.image_sizes.get(&source_key(o)).or_else(|| self.image_sizes.get(&format!("{}|disk", image_id(o)))).copied()
     }
 
-    /// Size of the thumbnail in a row: by the known size, otherwise the whole frame (until it is read).
-    fn thumb_size(&self, o: &ImageRef) -> (i32, i32) {
+    /// Size of the thumbnail in a row `max_w` px wide: by the known size, otherwise the whole frame (until it is read).
+    /// A column narrower than the frame (narrow window) scales the whole image down, nothing is cut off.
+    fn thumb_size(&self, o: &ImageRef, max_w: i32) -> (i32, i32) {
         let frame = self.thumb_frame();
-        match self.image_size(o) {
-            Some((w, h)) => {
-                let (w, h) = thumbnails::thumb_dims(w, h, frame.0, frame.1);
-                (w as i32, h as i32)
-            }
-            None => (frame.0 as i32, frame.1 as i32),
-        }
+        let (w, h) = self.image_size(o).unwrap_or(frame);
+        // the thumbnail as it is decoded, then as it is shown
+        let (w, h) = thumbnails::thumb_dims(w, h, frame.0, frame.1);
+        let (w, h) = thumbnails::thumb_dims(w, h, max_w.max(1) as u32, h.max(1));
+        (w as i32, h as i32)
     }
 
-    /// Height of the thumbnail in a row; a quiet error text is only one line.
-    fn thumb_height(&self, o: &ImageRef) -> i32 {
+    /// Height of the thumbnail in a row `max_w` px wide; a quiet error text is only one line.
+    fn thumb_height(&self, o: &ImageRef, max_w: i32) -> i32 {
         if self.thumb_errors.contains_key(&thumb_key(o, self.thumb_frame())) {
             return self.dp(18.0);
         }
-        self.thumb_size(o).1
+        self.thumb_size(o, max_w).1
     }
 
     /// Takes finished thumbnails from the worker threads. Returns true if a redraw is needed.
@@ -867,14 +1002,24 @@ impl App {
                 let m = file_mtime(&csv.path);
                 if m != self.csv_mtime {
                     self.csv_mtime = m;
-                    self.csv_limits = limits::read_csv(&csv.path).map(|t| limits::limits_from_csv(&t, csv)).unwrap_or_default();
+                    let text = limits::read_csv(&csv.path).ok();
+                    self.csv_limits = text.as_deref().map(|t| limits::limits_from_csv(t, csv)).unwrap_or_default();
+                    self.csv_history = text.as_deref().map(|t| history::history_from_csv(t, csv)).unwrap_or_default();
                 }
             }
-            None => self.csv_limits.clear(),
+            None => {
+                self.csv_limits.clear();
+                self.csv_history.clear();
+            }
         }
-        // status line files (a directory listing per tick, a file is read only when it changed)
+        // status line files (a directory listing per tick, a file is read only when it changed); a new reading is kept in
+        // the own history
         limits::refresh_status_files(self.data_dir.as_deref(), &mut self.status_files);
+        if self.own_history.update(self.data_dir.as_deref(), &self.status_files, t) {
+            self.own_version += 1;
+        }
         limits::assign_limits(&mut self.accounts, &self.csv_limits, &self.status_files);
+        self.update_paces(t);
         // hook events (a size check per account and tick, only new lines are read)
         let ids: Vec<String> = self.accounts.iter().map(|u| u.id.clone()).collect();
         self.events.refresh(self.data_dir.as_deref(), &ids);
@@ -884,6 +1029,7 @@ impl App {
         self.last_activity = last;
         self.search_sessions_changed();
         self.notifications(t);
+        self.update_tray(t);
         if let Some(f) = self.target_session.clone() {
             // test window: session by part of the title (a running one wins)
             let matches = |r: &&Session| r.title.contains(&f);
@@ -966,15 +1112,196 @@ impl App {
             self.balloon(&text);
             self.pending_balloon_session = Some(path);
         }
-        if waiting.len() != self.tip_waiting {
-            self.tip_waiting = waiting.len();
-            if self.tray {
-                let mut d = self.nid();
-                d.uFlags = NIF_TIP;
-                d.szTip = to_wide_array(&tip_text(self.tip_waiting));
-                unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
+        // the tray tip counts them (set by update_tray)
+        self.tip_waiting = waiting.len();
+    }
+
+    /// The pace and forecast of every subscription account from the CSV history, the own history and the limits now;
+    /// computed again only when one of them changed or a minute passed.
+    fn update_paces(&mut self, t: i64) {
+        let mut h = DefaultHasher::new();
+        (t / 60).hash(&mut h);
+        self.csv_mtime.hash(&mut h);
+        self.csv_history.len().hash(&mut h);
+        self.own_version.hash(&mut h);
+        self.own_history.files.values().map(History::len).sum::<usize>().hash(&mut h);
+        for u in &self.accounts {
+            (&u.id, &u.limits_key, &u.email, u.is_api()).hash(&mut h);
+            for (k, w) in u.limits.windows() {
+                (k.name(), w.percent.to_bits(), w.resets_at, w.measured_at).hash(&mut h);
             }
         }
+        let key = h.finish();
+        if key == self.pace_key {
+            return;
+        }
+        self.pace_key = key;
+        let hist = history::assign_history(&self.accounts, &self.csv_history, &self.own_history, &self.status_files);
+        self.paces = hist.iter().map(|(id, h)| (id.clone(), pace::account_pace(h, t))).collect();
+    }
+
+    /// The week of an account from its pace (None: no reading with a reset time, or an API account).
+    fn week_of(&self, u: &Account) -> Option<&WindowPace> {
+        self.paces.get(&u.id).and_then(|v| pace::week(v))
+    }
+
+    /// The subscription accounts in the order of the window with their week: the tray tip and the usage icon.
+    fn usage_weeks(&self, t: i64) -> Vec<(&Account, Option<&WindowPace>)> {
+        let (active, inactive) = self.display_indexes(t);
+        active.into_iter().chain(inactive).filter_map(|i| self.accounts.get(i)).filter(|u| !u.is_api()).map(|u| (u, self.week_of(u))).collect()
+    }
+
+    /// What the usage icon shows (number, colour and size), None with the logo: the week of `tray_usage_account`, or
+    /// the highest week.
+    fn wanted_usage_icon(&self, t: i64, size: i32) -> Option<(Option<String>, IconColor, i32, Option<f64>)> {
+        if self.config.tray_icon != TrayIcon::Usage {
+            return None;
+        }
+        let weeks = self.usage_weeks(t);
+        let list: Vec<(&str, &str, Option<f64>)> = weeks.iter().map(|(u, w)| (u.name.as_str(), u.limits_key.as_str(), pace::icon_percent(*w, t))).collect();
+        let week = pace::pick_usage_account(&list, self.config.tray_usage_account.as_deref()).and_then(|i| weeks[i].1);
+        let percent = pace::icon_percent(week, t);
+        Some((crate::tray_icon::icon_text(percent), pace::icon_color(week, t), size, percent))
+    }
+
+    /// The tray tip: every subscription account with its week, pace and forecast when any is known (crate::pace::tooltip),
+    /// otherwise "TrayHawk"; waiting sessions first ("TrayHawk: 2 waiting"). At most pace::TOOLTIP_MAX characters.
+    fn tray_tip(&self, t: i64) -> String {
+        let weeks = self.usage_weeks(t);
+        let waiting = (self.tip_waiting > 0).then(|| tip_text(self.tip_waiting));
+        if weeks.iter().all(|(_, w)| w.is_none()) {
+            return tip_text(self.tip_waiting);
+        }
+        let list: Vec<(&str, Option<&WindowPace>)> = weeks.iter().map(|(u, w)| (u.name.as_str(), *w)).collect();
+        let max = tip_room(waiting.as_deref());
+        fit_tip(waiting, &pace::tooltip_within(i18n::lang(), &list, t, &local_time, max))
+    }
+
+    /// The icon handle the tray shows now: the usage icon or the logo.
+    fn tray_hicon(&self) -> HICON {
+        if self.usage_hicon != 0 {
+            self.usage_hicon
+        } else {
+            self.icon
+        }
+    }
+
+    /// Sets the tray tip and the usage icon when they changed (a new HICON only when the number, colour or size
+    /// changed; the old one is destroyed). A change of the settings shows here within a second.
+    fn update_tray(&mut self, t: i64) {
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 256);
+        let want = self.wanted_usage_icon(t, size);
+        let key = want.as_ref().map(|(n, c, s, _)| (n.clone(), *c, *s));
+        let mut flags = 0;
+        let mut old = 0;
+        if key != self.usage_icon {
+            old = self.usage_hicon;
+            self.usage_hicon = match &want {
+                Some((_, color, size, percent)) => crate::tray_icon::icon_handle(&crate::tray_icon::icon_pixels(*size, *percent, *color), *size),
+                None => 0,
+            };
+            self.usage_icon = key;
+            flags |= NIF_ICON;
+        }
+        let tip = self.tray_tip(t);
+        if tip != self.tip {
+            self.tip = tip;
+            flags |= NIF_TIP;
+        }
+        if flags != 0 {
+            self.set_tray(flags);
+        }
+        // the taskbar has the new icon now; the old handle is not used anywhere any more
+        if old != 0 {
+            unsafe { DestroyIcon(old) };
+        }
+    }
+
+    /// NIM_MODIFY of the icon and (or) the tip, when the icon is in the tray.
+    fn set_tray(&self, flags: u32) {
+        if !self.tray {
+            return;
+        }
+        let mut d = self.nid();
+        d.uFlags = flags;
+        d.hIcon = self.tray_hicon();
+        d.szTip = to_wide_array(&self.tip);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
+    }
+
+    /// Whether the tray menu offers "Refresh limits now" (never in the demo) and whether it runs.
+    fn refresh_state(&self) -> tray_menu::Refresh {
+        match (self.config.limits_refresh_command.is_some() && self.demo.is_none(), self.refresh_rx.is_some()) {
+            (false, _) => tray_menu::Refresh::Off,
+            (true, false) => tray_menu::Refresh::Ready,
+            (true, true) => tray_menu::Refresh::Running,
+        }
+    }
+
+    /// "Refresh limits now" from the tray menu: starts `limits_refresh_command` on its own thread (never a second one
+    /// while it runs; never in the demo). False when nothing was started.
+    fn start_refresh(&mut self) -> bool {
+        if self.refresh_rx.is_some() || self.demo.is_some() {
+            return false;
+        }
+        let Some(cmd) = self.config.limits_refresh_command.clone() else { return false };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hwnd = self.hwnd;
+        refresh::start(cmd, refresh::TIMEOUT, move |r| {
+            let _ = tx.send(r);
+            if hwnd != 0 {
+                unsafe { PostMessageW(hwnd, WM_REFRESH, 0, 0) };
+            }
+        });
+        self.refresh_rx = Some(rx);
+        self.refresh_error = None;
+        // the week lines say "refreshing…" at once, not only at the next tick
+        if self.hwnd != 0 {
+            redraw(self.hwnd);
+        }
+        true
+    }
+
+    /// "Refresh limits now" runs: the week line of every subscription account says "refreshing…" instead of the age.
+    fn refreshing(&self) -> bool {
+        self.refresh_rx.is_some()
+    }
+
+    /// The account under whose full header the unit legend ("pp/h = percentage points per hour") stands: the first
+    /// shown subscription account with a live week. Once per window, not under every account.
+    fn legend_account(&self, t: i64) -> Option<&str> {
+        let (active, _) = self.display_indexes(t);
+        active
+            .into_iter()
+            .map(|i| &self.accounts[i])
+            .find(|u| !u.is_api() && u.limits.seven_day.as_ref().is_some_and(|w| !w.is_expired(t)))
+            .map(|u| u.id.as_str())
+    }
+
+    /// The refresh ended: after success the limits CSV is read again at once, an error shows in a balloon and on top of
+    /// the account list. True when it ended.
+    fn take_refresh(&mut self) -> bool {
+        let Some(rx) = &self.refresh_rx else { return false };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(RefreshError::Spawn("no result".into())),
+        };
+        self.refresh_rx = None;
+        match result {
+            Ok(_) => {
+                self.refresh_error = None;
+                self.csv_mtime = None;
+                self.tick();
+            }
+            Err(e) => {
+                let text = i18n::trf(Key::RefreshFailed, &[&e.text_in(i18n::lang())]);
+                self.pending_balloon_session = None;
+                self.balloon(&text);
+                self.refresh_error = Some(text);
+            }
+        }
+        true
     }
 
     /// A click on a balloon: the session of a waiting balloon is selected.
@@ -1008,8 +1335,8 @@ impl App {
         let mut d = self.nid();
         d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         d.uCallbackMessage = WM_TRAY;
-        d.hIcon = self.icon;
-        d.szTip = to_wide_array(&tip_text(self.tip_waiting));
+        d.hIcon = self.tray_hicon();
+        d.szTip = to_wide_array(&self.tip);
         self.tray = unsafe { Shell_NotifyIconW(NIM_ADD, &mut d) } != 0;
     }
 
@@ -1051,7 +1378,19 @@ impl App {
         self.config.show_costs.hash(&mut h);
         self.config.show_account_cost.hash(&mut h);
         (self.config.account_order == crate::config::AccountOrder::Manual).hash(&mut h);
+        (self.config.limits_detail == LimitsDetail::Full).hash(&mut h);
+        self.refresh_error.hash(&mut h);
+        self.refreshing().hash(&mut h);
+        // pace and forecast: a new reading, a changed pace or outlook redraws the header (the minute above covers the
+        // "in 1 d 7 h" and "measured 13 min ago" texts)
+        self.pace_key.hash(&mut h);
         for u in &self.accounts {
+            if let Some(ws) = self.paces.get(&u.id) {
+                format!("{ws:?}").hash(&mut h);
+            }
+            for (name, w) in &u.limits.models {
+                (name, w.percent.to_bits(), w.resets_at).hash(&mut h);
+            }
             u.id.hash(&mut h);
             u.name.hash(&mut h);
             u.order.hash(&mut h);
@@ -1162,6 +1501,21 @@ impl App {
             let s = i18n::trf(Key::ConfigError, &[e]);
             p.text(&self.fonts.small, th.error, &s, rect(pad, y + self.dp(6.0), width, self.dp(18.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += self.dp(26.0);
+        }
+        if let Some(e) = &self.refresh_error {
+            // "Refresh limits now" failed: the error stays on top until the next refresh (wrapped, it names the cause)
+            let lines = wrap_text(e, width, &|s: &str| p.text_width(&self.fonts.small, s));
+            for (i, line) in lines.iter().enumerate() {
+                let ly = y + self.dp(6.0) + i as i32 * self.dp(17.0);
+                p.text(&self.fonts.small, th.error, line, rect(pad, ly, width, self.dp(18.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+            y += self.dp(9.0) + lines.len().max(1) as i32 * self.dp(17.0);
+        }
+        if self.accounts.is_empty() {
+            // the right side explains where TrayHawk looks
+            let r = rect(pad, y + self.dp(8.0), width, self.dp(18.0));
+            p.text(&self.fonts.small, th.muted, i18n::tr(Key::MenuNoAccounts), r, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += self.dp(30.0);
         }
         for &ui in &active {
             let u = self.accounts[ui].clone();
@@ -1430,7 +1784,7 @@ impl App {
             DrawTextW(p.dc, t.as_ptr(), t.len() as i32, &mut rc, DT_WORDBREAK | DT_EDITCONTROL | DT_EXPANDTABS | DT_NOPREFIX | DT_CALCRECT);
             rc.bottom - rc.top
         };
-        let thumb_extra = row.step.image.as_ref().map(|o| self.thumb_height(o) + self.dp(8.0)).unwrap_or(0);
+        let thumb_extra = row.step.image.as_ref().map(|o| self.thumb_height(o, (text_w - indent).max(40)) + self.dp(8.0)).unwrap_or(0);
         text_h.max(self.dp(20.0)) + self.dp(10.0) + if agent_header { self.dp(26.0) } else { 0 } + thumb_extra
     }
 
@@ -1498,7 +1852,7 @@ impl App {
     }
 
     /// A press on the window: true when it hit the settings button. The click ends the hover and its tooltip, and
-    /// stops the tooltip timer, so a late timer cannot show the tooltip over the settings window (AGENTS.md 12a).
+    /// stops the tooltip timer, so a late timer cannot show the tooltip over the settings window.
     fn settings_click(&mut self, x: i32, y: i32) -> bool {
         if !self.settings_hit(x, y) {
             return false;
@@ -1552,7 +1906,7 @@ impl App {
         );
         p.text(
             &self.fonts.bold,
-            limit_color(&th, share.unwrap_or(0.0)),
+            budget_color(&th, share.unwrap_or(0.0)),
             &right,
             rect(pad + width - right_w, ry, right_w, self.dp(22.0)),
             DT_LEFT | DT_SINGLELINE,
@@ -1564,7 +1918,7 @@ impl App {
             p.round_rect(rect(pad, by, width, bh), bh as f32 / 2.0, th.line);
             let w = ((share.clamp(0.0, 100.0) / 100.0) * width as f64).round() as i32;
             if w > 0 {
-                p.round_rect(rect(pad, by, w.max(bh), bh), bh as f32 / 2.0, limit_color(&th, share));
+                p.round_rect(rect(pad, by, w.max(bh), bh), bh as f32 / 2.0, budget_color(&th, share));
             }
         }
         // badge "paid from credit" on the right under the bar
@@ -1594,7 +1948,10 @@ impl App {
         let share = headline.as_ref().map(|(_, x)| *x);
         let right = headline.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
         let right_w = p.text_width(&self.fonts.bold, &right);
-        let right_color = share.map(|x| limit_color(&th, x)).unwrap_or(th.muted);
+        // number and bar in the colour of the tray icon (one scale, see header_scale), grey when the reading is old
+        let week_live = l.seven_day.as_ref().is_some_and(|w| !w.is_expired(t));
+        let scale = share.map(|x| if headline_stale(l, t) { IconColor::Gray } else { header_scale(x, self.week_of(u), week_live, t) });
+        let right_color = scale.map(|c| usage_color(&th, c)).unwrap_or(th.muted);
         p.text(
             &self.fonts.bold,
             th.text,
@@ -1608,7 +1965,7 @@ impl App {
             if let Some(x) = share {
                 let w = ((x.clamp(0.0, 100.0) / 100.0) * width as f64).round() as i32;
                 if w > 0 {
-                    p.round_rect(rect(pad, y, w.max(h), h), h as f32 / 2.0, limit_color(&th, x));
+                    p.round_rect(rect(pad, y, w.max(h), h), h as f32 / 2.0, right_color);
                 }
             }
         };
@@ -1626,32 +1983,66 @@ impl App {
             }
             return by + self.dp(32.0);
         }
-        // one bar, as before: the share shown on the right (the week, or five hours when the week is not known)
+        // one bar: the share shown on the right (the week, or five hours when the week is not known)
         let bh = self.dp(4.0);
         bar(by, bh, share);
-        let (lines, age, stale) = limit_caption(l, t, today);
-        let color = if stale { th.faint } else { th.muted };
+        let lang = i18n::lang();
+        let (lines, age, stale) = limit_caption_in(lang, l, t, today);
+        // "Refresh limits now" runs: the place of the age says so until the result (or the error on top) comes
+        let age = caption_age(lang, age, self.refreshing());
+        let color = th.muted;
+        let age_color = if self.refreshing() { th.accent } else { color };
         let mut cy = by + bh + self.dp(5.0);
         let first = lines.first().map(String::as_str).unwrap_or("");
         let joined = [first, age.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
-        let mut rows: Vec<&str> = Vec::new();
-        if first.is_empty() || age.is_empty() || p.text_width(&self.fonts.small, &joined) <= width {
-            rows.push(&joined);
+        let mut rows: Vec<CaptionRow> = Vec::new();
+        if first.is_empty() || age.is_empty() {
+            rows.push(CaptionRow::new(joined, if first.is_empty() { age_color } else { color }));
+        } else if p.text_width(&self.fonts.small, &joined) <= width {
+            rows.push(CaptionRow { tail: Some((age, age_color)), ..CaptionRow::new(format!("{first} · "), color) });
         } else {
             // too long for one line: the age goes on its own line
-            rows.push(first);
-            rows.push(&age);
+            rows.push(CaptionRow::new(first, color));
+            rows.push(CaptionRow::new(age, age_color));
         }
-        rows.extend(lines.iter().skip(1).map(String::as_str));
-        // the five-hour line under the week (the last row) in the limit colour from 75 %, so a near limit is seen
-        let five_color = five_hour_alert(l, t, stale).map(|x| limit_color(&th, x));
-        let last = rows.len() - 1;
+        // under the week: the forecast in bold, then (full) pace, budget and model weeks; long lines wrap
+        let measure = |s: &str| p.text_width(&self.fonts.small, s);
+        let measure_bold = |s: &str| p.text_width(&self.fonts.small_bold, s);
+        let week_shown = l.seven_day.is_some();
+        let pace_lines = if week_shown { header_pace_lines(lang, self.config.limits_detail, self.week_of(u), l, t, &local_time) } else { Vec::new() };
+        let legend = !pace_lines.is_empty() && self.config.limits_detail == LimitsDetail::Full && self.legend_account(t) == Some(u.id.as_str());
+        for (text, tone) in pace_lines {
+            let (c, strong) = match tone {
+                Tone::Plain => (color, false),
+                Tone::Forecast(_) if stale => (color, false),
+                Tone::Forecast(IconColor::Orange) => (th.warn, true),
+                Tone::Forecast(IconColor::Red) => (th.error, true),
+                Tone::Forecast(_) => (th.text, true),
+            };
+            let lines = if strong { wrap_text(&text, width, &measure_bold) } else { wrap_text(&text, width, &measure) };
+            rows.extend(lines.into_iter().map(|s| CaptionRow { strong, ..CaptionRow::new(s, c) }));
+        }
+        // the unit once, under the first subscription account: "pp/h = percentage points per hour" (Key::PaceLegend)
+        if legend {
+            rows.extend(wrap_text(i18n::t(lang, Key::PaceLegend), width, &measure).into_iter().map(|s| CaptionRow::new(s, th.faint)));
+        }
+        // the five-hour line under the week (the last row) in the limit colour from 85 % (the same scale), so a near
+        // limit is seen
+        let five_color = five_hour_alert(l, t, stale).map(|x| usage_color(&th, pace::share_color(x, None)));
+        for (i, row) in lines.iter().enumerate().skip(1) {
+            let c = if i == lines.len() - 1 { five_color.unwrap_or(color) } else { color };
+            rows.push(CaptionRow::new(row.as_str(), c));
+        }
         for (i, row) in rows.iter().enumerate() {
             if i > 0 {
                 cy += self.dp(17.0);
             }
-            let c = if i == last { five_color.unwrap_or(color) } else { color };
-            p.text(&self.fonts.small, c, row, rect(pad, cy, width, line_h), flags);
+            let font = if row.strong { &self.fonts.small_bold } else { &self.fonts.small };
+            p.text(font, row.color, &row.text, rect(pad, cy, width, line_h), flags);
+            if let Some((tail, c)) = &row.tail {
+                let x = p.text_width(font, &row.text);
+                p.text(font, *c, tail, rect(pad + x, cy, width - x, line_h), flags);
+            }
         }
         cy + self.dp(24.0)
     }
@@ -1859,9 +2250,9 @@ impl App {
                 );
                 if let Some(o) = &k.image {
                     // thumbnail under the step text (a read of an image)
-                    let nh = self.thumb_height(o);
-                    let (nx, ny) = (tx + indent, y + vh - self.dp(8.0) - nh);
                     let max_w = (text_w - indent).max(40);
+                    let nh = self.thumb_height(o, max_w);
+                    let (nx, ny) = (tx + indent, y + vh - self.dp(8.0) - nh);
                     let key = thumb_key(o, frame);
                     let radius = self.dp(6.0) as f32;
                     if let Some(&(err, _)) = self.thumb_errors.get(&key) {
@@ -1872,15 +2263,20 @@ impl App {
                             requests.push(z);
                         }
                     } else if let Some(n) = self.thumb_cache.get(&key) {
-                        let (w, h) = (n.w as i32, n.h as i32);
-                        p.image(nx, ny, w, h, max_w, &n.px, radius, th.panel);
-                        p.round_rect_outline(rect(nx, ny, w.min(max_w), h), radius, 1.0, th.line);
+                        let (w, h) = self.thumb_size(o, max_w);
+                        if (w as u32, h as u32) == (n.w, n.h) {
+                            p.image(nx, ny, w, h, max_w, &n.px, radius, th.panel);
+                        } else {
+                            let small = thumbnails::scale_down(&n.px, n.w, n.h, w as u32, h as u32);
+                            p.image(nx, ny, w, h, max_w, &small, radius, th.panel);
+                        }
+                        p.round_rect_outline(rect(nx, ny, w, h), radius, 1.0, th.line);
                         let above = ny.max(head_h);
-                        self.hits_thumbs.push((rect(nx, above, w.min(max_w), ny + h - above), o.clone()));
+                        self.hits_thumbs.push((rect(nx, above, w, ny + h - above), o.clone()));
                     } else {
                         // until it is read: a quiet frame of the future size
-                        let w = self.thumb_size(o).0;
-                        p.round_rect(rect(nx, ny, w.min(max_w), nh), radius, th.hover);
+                        let w = self.thumb_size(o, max_w).0;
+                        p.round_rect(rect(nx, ny, w, nh), radius, th.hover);
                         if let Some(z) = self.thumb_request(o) {
                             requests.push(z);
                         }
@@ -2259,10 +2655,9 @@ fn file_mtime(p: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// Captions under the limit bar of a subscription account, the way the header read before TrayHawk:
-/// the week ("week · resets Thu 10 Dec 12:00"), then the five-hour window when it is known ("5 h · 23.5% · resets 22:15").
+/// Captions under the limit bar of a subscription account: the week ("week · resets Thu 10 Dec 12:00"), then the five-hour window when it is known ("5 h · 23.5% · resets 22:15").
 /// Also returns the age of the newest value ("measured 13 min ago", joined to the first line when it fits) and whether
-/// it is older than LIMIT_STALE_S. A window past its reset says so instead of an old share.
+/// it is older than pace::STALE_AFTER_S. A window past its reset says so instead of an old share.
 fn limit_caption_in(lang: Lang, l: &Limits, t: i64, today: LocalTime) -> (Vec<String>, String, bool) {
     let mut lines: Vec<String> = Vec::new();
     // rounded to the whole minute: a reset at 11:59:59 reads "12:00"
@@ -2272,7 +2667,8 @@ fn limit_caption_in(lang: Lang, l: &Limits, t: i64, today: LocalTime) -> (Vec<St
         let week = i18n::t(lang, Key::LimitWeek);
         lines.push(match (w.is_expired(t), w.resets_at) {
             (true, _) => format!("{week} · {after}"),
-            (false, Some(r)) => format!("{week} · {}", reset(r)),
+            // "week · resets Wed 9 Dec 23:00 (in 1 d 7 h)"
+            (false, Some(r)) => format!("{week} · {} {}", reset(r), i18n::tf(lang, Key::LimitResetIn, &[&pace::duration(lang, r - t)])),
             (false, None) => week.to_string(),
         });
     }
@@ -2286,18 +2682,96 @@ fn limit_caption_in(lang: Lang, l: &Limits, t: i64, today: LocalTime) -> (Vec<St
     }
     let (age, stale) = match l.measured_at() {
         Some(m) if t - m < 60 => (i18n::t(lang, Key::LimitMeasuredNow).to_string(), false),
-        Some(m) => (i18n::tf(lang, Key::LimitMeasured, &[&i18n::duration(lang, t - m)]), t - m > LIMIT_STALE_S),
+        Some(m) => (i18n::tf(lang, Key::LimitMeasured, &[&i18n::duration(lang, t - m)]), t - m > pace::STALE_AFTER_S),
         None => (String::new(), false),
     };
     (lines, age, stale)
 }
 
 /// `limit_caption_in` in the current language.
+#[cfg(test)]
 fn limit_caption(l: &Limits, t: i64, today: LocalTime) -> (Vec<String>, String, bool) {
     limit_caption_in(i18n::lang(), l, t, today)
 }
 
-/// The share on the right of a subscription header: the 7-day window without a prefix ("84.8%"), as before; only when
+/// The age in the week line ("measured 13 min ago"), or "refreshing…" while "Refresh limits now" runs.
+fn caption_age(lang: Lang, age: String, refreshing: bool) -> String {
+    if refreshing {
+        i18n::t(lang, Key::LimitRefreshing).to_string()
+    } else {
+        age
+    }
+}
+
+/// How a line under the week is coloured: like the rest of the caption, or by the forecast.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tone {
+    Plain,
+    Forecast(IconColor),
+}
+
+/// One row under the bar of a subscription header: the text and its colour, a second text right after it in its own
+/// colour ("refreshing…"), and whether it is the forecast (bold).
+struct CaptionRow {
+    text: String,
+    color: u32,
+    tail: Option<(String, u32)>,
+    strong: bool,
+}
+
+impl CaptionRow {
+    fn new(text: impl Into<String>, color: u32) -> CaptionRow {
+        CaptionRow { text: text.into(), color, tail: None, strong: false }
+    }
+}
+
+/// The lines under the week line of a subscription header (crate::pace texts).
+/// Compact: one forecast sentence ("reaches 100% on Wed 9 Dec 19:48, 3 h 12 min before reset", "lasts until reset (~97%)",
+/// "pace not known yet"). Full: the forecast first, it is what the numbers are for ("forecast: at the pace of the last
+/// 24 h …"), then "pace: 24 h … · 3 h … · week average …", "budget to reset: …" and every model week that is not past
+/// its reset ("week Fable 0%").
+/// Nothing about the pace past the reset of the week (its line says "after reset"). The forecast is orange when it
+/// reaches 100 % before the reset (red from 95 %) and red when the week is used up, as the usage icon; a forecast that
+/// lasts keeps the colour of the text (Green here), so the colour never contradicts the words.
+fn header_pace_lines(lang: Lang, detail: LimitsDetail, week: Option<&WindowPace>, l: &Limits, t: i64, local: &dyn Fn(i64) -> LocalTime) -> Vec<(String, Tone)> {
+    let mut out = Vec::new();
+    let live = l.seven_day.as_ref().is_some_and(|w| !w.is_expired(t));
+    match week.filter(|w| !w.is_expired(t) && w.outlook != pace::Outlook::AfterReset) {
+        Some(w) => {
+            let tone = match (w.outlook, pace::icon_color(Some(w), t)) {
+                (pace::Outlook::Reaches { .. } | pace::Outlook::Spent, c) => Tone::Forecast(c),
+                (pace::Outlook::Unknown, _) => Tone::Plain,
+                _ => Tone::Forecast(IconColor::Green),
+            };
+            match detail {
+                LimitsDetail::Compact => out.push((pace::forecast_text(lang, w, false, local), tone)),
+                LimitsDetail::Full => {
+                    // "pace: 24 h …", or only "pace not known yet" (not "pace: pace not known yet")
+                    let known = w.per_24h.is_some() || w.per_3h.is_some() || w.window_average.is_some();
+                    let line = pace::pace_line(lang, w);
+                    if w.outlook != pace::Outlook::Unknown {
+                        out.push((i18n::tf(lang, Key::ForecastLabel, &[&pace::forecast_text(lang, w, true, local)]), tone));
+                    }
+                    out.push((if known { i18n::tf(lang, Key::PaceLabel, &[&line]) } else { line }, Tone::Plain));
+                    if let Some(b) = pace::budget_text(lang, w) {
+                        out.push((b, Tone::Plain));
+                    }
+                }
+            }
+        }
+        // a week without a history (no reset time in its readings): the pace is not known yet
+        None if live && week.is_none() => out.push((i18n::t(lang, Key::PaceUnknown).to_string(), Tone::Plain)),
+        None => {}
+    }
+    if detail == LimitsDetail::Full {
+        for (name, m) in l.models.iter().filter(|(_, m)| !m.is_expired(t)) {
+            out.push((pace::model_week_text(lang, name, m.percent), Tone::Plain));
+        }
+    }
+    out
+}
+
+/// The share on the right of a subscription header: the 7-day window without a prefix ("84.8%"); only when
 /// the week is unknown or past its reset the five-hour window with its name ("5 h 23.5%").
 fn limit_headline_in(lang: Lang, l: &Limits, t: i64) -> Option<(String, f64)> {
     let live = |w: &Option<LimitWindow>| w.as_ref().filter(|w| !w.is_expired(t)).map(|w| w.percent);
@@ -2306,6 +2780,13 @@ fn limit_headline_in(lang: Lang, l: &Limits, t: i64) -> Option<(String, f64)> {
         (None, Some(x)) => Some((format!("{} {}", i18n::t(lang, Key::LimitFiveHours), i18n::percent(lang, x)), x)),
         (None, None) => None,
     }
+}
+
+/// Whether the reading behind the headline (`limit_headline_in`) is older than pace::STALE_AFTER_S: its number and bar
+/// are then grey, as the tray icon.
+fn headline_stale(l: &Limits, t: i64) -> bool {
+    let live = |w: &Option<LimitWindow>| w.as_ref().filter(|w| !w.is_expired(t)).map(|w| w.measured_at);
+    live(&l.seven_day).or_else(|| live(&l.five_hour)).flatten().is_some_and(|m| t - m > pace::STALE_AFTER_S)
 }
 
 /// Header of an API account: the sum of this month on the right ("124.79 USD", "≥ …" with unpriced requests) and the
@@ -2327,11 +2808,12 @@ fn api_header_texts_in(lang: Lang, show_costs: bool, month: Option<&costs::Summa
     (right, caption)
 }
 
-/// The share of the five-hour window when its own line (under the week) is drawn in the limit colour: from 75 %,
-/// not past its reset and not stale. Without the week the five hours are the headline on the right instead.
+/// The share of the five-hour window when its own line (under the week) is drawn in the limit colour: from
+/// pace::THRESHOLD (85 %, the scale of the week and the icon), not past its reset and not stale. Without the week the
+/// five hours are the headline on the right instead.
 fn five_hour_alert(l: &Limits, t: i64, stale: bool) -> Option<f64> {
     l.seven_day.as_ref()?;
-    l.five_hour.as_ref().filter(|w| !stale && !w.is_expired(t) && w.percent >= 75.0).map(|w| w.percent)
+    l.five_hour.as_ref().filter(|w| !stale && !w.is_expired(t) && pace::over_threshold(w.percent)).map(|w| w.percent)
 }
 
 /// The budget bar of an API account: this month's share of the budget in percent; None (no bar) without a sum or with a
@@ -2349,7 +2831,9 @@ fn open_link(url: &str) {
     unsafe { ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
 }
 
-fn limit_color(th: &Theme, p: f64) -> u32 {
+/// Colour of the monthly budget share of an API account: its own scale, orange from 75 % and red from 90 % of the
+/// budget (docs/limits.md); a subscription limit uses `usage_color` instead.
+fn budget_color(th: &Theme, p: f64) -> u32 {
     if p >= 90.0 {
         th.error
     } else if p >= 75.0 {
@@ -2357,6 +2841,25 @@ fn limit_color(th: &Theme, p: f64) -> u32 {
     } else {
         th.accent
     }
+}
+
+/// A colour of the one scale of subscription limits (pace::share_color, the tray icon's) in the window: red, orange,
+/// grey for an old reading, otherwise the accent of Windows (green in the icon, which has no accent to follow).
+fn usage_color(th: &Theme, c: IconColor) -> u32 {
+    match c {
+        IconColor::Red => th.error,
+        IconColor::Orange => th.warn,
+        IconColor::Green => th.accent,
+        IconColor::Gray => th.muted,
+    }
+}
+
+/// The scale of the number and bar of a subscription header, the same as the tray icon: the week's share with the
+/// forecast of its pace (orange from 85 % or when it runs out before the reset, red from 95 % or used up). When the
+/// headline is not the week (`week_live` false: the five hours), or the week has no forecast, the share alone decides.
+fn header_scale(share: f64, week: Option<&WindowPace>, week_live: bool, t: i64) -> IconColor {
+    let outlook = week.filter(|w| week_live && !w.is_expired(t) && w.outlook != pace::Outlook::AfterReset).map(|w| w.outlook);
+    pace::share_color(share, outlook)
 }
 
 fn redraw(h: HWND) {
@@ -2412,8 +2915,14 @@ unsafe fn append_items(menu: HMENU, items: &[MenuItem]) {
 
 /// Right click on the tray icon: the menu at the mouse, then its command.
 unsafe fn show_tray_menu(h: HWND) {
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    show_tray_menu_at(h, pt);
+}
+
+unsafe fn show_tray_menu_at(h: HWND, pt: POINT) {
     let cli_found = setup::cli_path().is_some_and(|p| p.is_file());
-    let Some(items) = with_app(|a| tray_menu::build(&a.menu_accounts(), cli_found, a.demo.is_some())) else { return };
+    let Some(items) = with_app(|a| tray_menu::build(&a.menu_accounts(), cli_found, a.demo.is_some(), a.refresh_state())) else { return };
     let menu = CreatePopupMenu();
     if menu == 0 {
         return;
@@ -2421,8 +2930,6 @@ unsafe fn show_tray_menu(h: HWND) {
     append_items(menu, &items);
     // without the foreground window the menu would not close on a click elsewhere
     SetForegroundWindow(h);
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
     let id = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, h, null());
     PostMessageW(h, WM_NULL, 0, 0);
     DestroyMenu(menu);
@@ -2537,6 +3044,9 @@ unsafe fn run_menu_command(h: HWND, cmd: MenuCmd) {
             }
         }
         MenuCmd::Toggle(i) => toggle_account(h, i),
+        MenuCmd::RefreshLimits => {
+            with_app(|a| a.start_refresh());
+        }
     }
 }
 
@@ -2559,6 +3069,11 @@ pub(crate) fn main_theme() -> Option<Theme> {
 /// Account folders the main window shows and their names.
 pub(crate) fn shown_accounts() -> Option<Vec<(PathBuf, String)>> {
     with_app(|a| a.accounts.iter().map(|u| (u.dir.clone(), u.name.clone())).collect())
+}
+
+/// The subscription accounts the usage icon can show, in the order of the window: (name, limits key).
+pub(crate) fn usage_accounts() -> Option<Vec<(String, String)>> {
+    with_app(|a| a.usage_weeks(now()).into_iter().map(|(u, _)| (u.name.clone(), u.limits_key.clone())).collect())
 }
 
 /// Account folders in the order the main window draws them (active ones, then idle ones).
@@ -2711,15 +3226,19 @@ pub fn run(v: Options) -> i32 {
             hIconSm: icon_small,
         };
         RegisterClassExW(&wc);
-        let scale = GetDpiForSystem().max(96) as f32 / 96.0;
+        if let Some(s) = v.snapshot_scale.filter(|_| test_mode) {
+            let _ = SNAPSHOT_SCALE.set(s.clamp(1.0, 3.0));
+        }
+        let scale = SNAPSHOT_SCALE.get().copied().unwrap_or(GetDpiForSystem().max(96) as f32 / 96.0);
         let title = ws(APP_NAME);
+        let (x, y) = if snapshot_off_screen() { (-12_000, 0) } else { (CW_USEDEFAULT, CW_USEDEFAULT) };
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            x,
+            y,
             (v.width as f32 * scale) as i32,
             (v.height as f32 * scale) as i32,
             0,
@@ -2730,7 +3249,8 @@ pub fn run(v: Options) -> i32 {
         if hwnd == 0 {
             return 1;
         }
-        let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        // a snapshot can be drawn at another scale than the screen (--snapshot-scale 2: sharp pictures for the README)
+        let scale = scale_of(hwnd);
         let mut app = App::new(hwnd, scale, &v, icon_small);
         app.apply_language();
         if v.demo.is_some() {
@@ -2762,13 +3282,26 @@ pub fn run(v: Options) -> i32 {
             if let Some((from, slot)) = v.settings_drag {
                 crate::settings_window::snapshot_drag(from, slot);
             }
+            if let Some(pct) = v.scroll.filter(|_| v.settings) {
+                // the settings page scrolled (the usage rows lie below the fold)
+                crate::settings_window::snapshot_scroll(pct);
+            }
         }
         if test_mode {
             if let Some(text) = &v.add_account {
                 open_settings(hwnd);
                 crate::settings_window::snapshot_add_account(text);
             }
-            with_app(|a| a.snapshot_header_menu = v.header_menu);
+            with_app(|a| {
+                a.snapshot_header_menu = v.header_menu;
+                a.snapshot_tray_menu = v.tray_menu;
+                if v.refreshing {
+                    // a channel whose sender never sends nor closes: the refresh "runs" for the whole snapshot
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::mem::forget(tx);
+                    a.refresh_rx = Some(rx);
+                }
+            });
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -2826,8 +3359,12 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_GETMINMAXINFO => {
             let mi = lp as *mut MINMAXINFO;
-            let scale = GetDpiForWindow(h).max(96) as f32 / 96.0;
+            let scale = scale_of(h);
             (*mi).ptMinTrackSize = POINT { x: (760.0 * scale) as i32, y: (480.0 * scale) as i32 };
+            if SNAPSHOT_SCALE.get().is_some() {
+                // a picture at 200 % may be larger than the screen
+                (*mi).ptMaxTrackSize = POINT { x: 8000, y: 8000 };
+            }
             0
         }
         WM_DPICHANGED => {
@@ -2951,6 +3488,19 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         SetTimer(h, TIMER_MENU_SHOT, 600, null());
                         show_header_menu(h, ui, pt);
                     }
+                    DestroyWindow(h);
+                    return 0;
+                }
+                if with_app(|a| a.snapshot_tray_menu) == Some(true) {
+                    // the tray menu over the top left of the window (Explorer draws the tray tip, so only its text is
+                    // written); the timer takes the picture inside the menu loop and closes it
+                    if let Some((Some(c), tip)) = with_app(|a| (a.snapshot.clone(), a.tray_tip(now()))) {
+                        let _ = std::fs::write(c.with_extension("tip.txt"), tip + "\n");
+                    }
+                    let mut pt = POINT { x: 40, y: 60 };
+                    ClientToScreen(h, &mut pt);
+                    SetTimer(h, TIMER_MENU_SHOT, 600, null());
+                    show_tray_menu_at(h, pt);
                     DestroyWindow(h);
                     return 0;
                 }
@@ -3131,6 +3681,12 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
+        WM_REFRESH => {
+            if with_app(|a| a.take_refresh()) == Some(true) {
+                redraw(h);
+            }
+            0
+        }
         WM_KEYDOWN => {
             let (ctrl, shift) = (key_down(VK_CONTROL), key_down(VK_SHIFT));
             // Ctrl+, opens the settings (VK_OEM_COMMA)
@@ -3144,6 +3700,18 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 redraw(h);
             } else if with_app(|a| a.key(wp)) == Some(true) {
                 redraw(h);
+            }
+            0
+        }
+        WM_CLOSE => {
+            // the X and Alt+F4 hide the window: whoever closes it still wants the alerts; Quit is in the tray menu
+            match tray_toggle::on_close(with_app(|a| a.tray) == Some(true)) {
+                OnClose::Hide => {
+                    ShowWindow(h, SW_HIDE);
+                }
+                OnClose::Quit => {
+                    DestroyWindow(h);
+                }
             }
             0
         }
@@ -3164,14 +3732,46 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 mod tests {
     use super::*;
 
+    /// The number and bar of a subscription header never contradict the icon or the forecast: 92 % that lasts is
+    /// orange (not red over "lasts until reset"), as the icon.
+    #[test]
+    fn header_colour_is_the_icon_colour() {
+        let t = 1_796_670_000;
+        let cases = [
+            (41.2, Outlook::Lasts { at_reset: 75.0 }, IconColor::Green),
+            (80.0, Outlook::Reaches { at: t + 3600, before_reset: 7200 }, IconColor::Orange),
+            (92.0, Outlook::Lasts { at_reset: 97.0 }, IconColor::Orange),
+            (94.9, Outlook::Lasts { at_reset: 99.0 }, IconColor::Orange),
+            (95.0, Outlook::Lasts { at_reset: 99.0 }, IconColor::Red),
+            (100.0, Outlook::Spent, IconColor::Red),
+        ];
+        for (percent, outlook, want) in cases {
+            let w = week_pace(percent, t, 30 * 3600, outlook);
+            assert_eq!(header_scale(percent, Some(&w), true, t), want, "{percent}");
+            assert_eq!(pace::icon_color(Some(&w), t), want, "{percent}: the icon");
+        }
+        // the five hours as the headline (no week): the share alone on the same scale
+        let w = week_pace(40.0, t, 30 * 3600, Outlook::Reaches { at: t + 3600, before_reset: 7200 });
+        assert_eq!(header_scale(80.0, Some(&w), false, t), IconColor::Green);
+        assert_eq!(header_scale(90.0, None, false, t), IconColor::Orange);
+    }
+
     #[test]
     fn percent_and_color() {
         assert_eq!(i18n::percent(Lang::En, 82.34), "82.3%");
         assert!(i18n::percent(Lang::Sk, 82.34).starts_with("82,3"));
         let th = Theme::new(false, None);
-        assert_eq!(limit_color(&th, 91.0), th.error);
-        assert_eq!(limit_color(&th, 80.0), th.warn);
-        assert_eq!(limit_color(&th, 10.0), th.accent);
+        // API budget: its own scale 75 / 90
+        assert_eq!(budget_color(&th, 91.0), th.error);
+        assert_eq!(budget_color(&th, 80.0), th.warn);
+        assert_eq!(budget_color(&th, 10.0), th.accent);
+        // subscription: the scale of the icon, 85 / 95 and the forecast
+        assert_eq!(usage_color(&th, pace::share_color(96.0, None)), th.error);
+        assert_eq!(usage_color(&th, pace::share_color(90.0, None)), th.warn);
+        assert_eq!(usage_color(&th, pace::share_color(80.0, None)), th.accent);
+        assert_eq!(usage_color(&th, IconColor::Gray), th.muted);
+        // the colour belongs to the number as it is written ("95.0%" is red)
+        assert_eq!((i18n::percent(Lang::En, 94.96).as_str(), usage_color(&th, pace::share_color(94.96, None))), ("95.0%", th.error));
         // Shell_NotifyIconW rejects a structure of another size (64-bit Windows: 976 bytes)
         assert_eq!(std::mem::size_of::<NOTIFYICONDATAW>(), 976);
     }
@@ -3231,21 +3831,24 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                format!("week · resets {}", i18n::reset_when(Lang::En, local_time(week_reset), today)),
+                format!("week · resets {} (in 3 d 0 h)", i18n::reset_when(Lang::En, local_time(week_reset), today)),
                 format!("5 h · 23.5% · resets {}", i18n::reset_when(Lang::En, local_time(five_reset), today)),
             ]
         );
         assert_eq!((age.as_str(), stale), ("measured 4 min ago", false));
-        // the same header in Slovak (the words themselves are checked in i18n::tests::header_words_as_before)
+        // the same header in Slovak (the words themselves are checked in i18n::tests::header_words)
         let sk = |k: Key| i18n::t(Lang::Sk, k);
         let sk_reset = |r: i64| i18n::tf(Lang::Sk, Key::LimitResets, &[&i18n::reset_when(Lang::Sk, local_time(r), today)]);
         let (lines, age, _) = limit_caption_in(Lang::Sk, &l, t, today);
         assert_eq!(
             lines,
-            vec![format!("{} · {}", sk(Key::LimitWeek), sk_reset(week_reset)), format!("{} · 23,5 % · {}", sk(Key::LimitFiveHours), sk_reset(five_reset)),]
+            vec![
+                format!("{} · {} {}", sk(Key::LimitWeek), sk_reset(week_reset), i18n::tf(Lang::Sk, Key::LimitResetIn, &["3 d 0 h"])),
+                format!("{} · 23,5 % · {}", sk(Key::LimitFiveHours), sk_reset(five_reset)),
+            ]
         );
         assert_eq!(age, i18n::tf(Lang::Sk, Key::LimitMeasured, &["4 min"]));
-        // past the reset: no old share; older than 6 hours: stale
+        // past the reset: no old share; older than 2 hours: stale
         let old = Limits { five_hour: w(90.0, Some(t - 10), t - 7 * 3600), seven_day: w(41.2, None, t - 7 * 3600), ..Default::default() };
         let (lines, age, stale) = limit_caption_in(Lang::En, &old, t, today);
         assert_eq!(lines, vec!["week".to_string(), "5 h · after reset".to_string()]);
@@ -3258,6 +3861,18 @@ mod tests {
         assert_eq!(limit_caption_in(Lang::En, &fresh, t, today), (vec!["week".to_string()], "measured just now".to_string(), false));
         assert_eq!(limit_caption_in(Lang::Sk, &fresh, t, today).1, sk(Key::LimitMeasuredNow));
         assert_eq!(limit_caption(&Limits::default(), t, today), (Vec::new(), String::new(), false));
+        // one limit of 2 hours for the caption, the number with its bar and the tray icon
+        for (age, old) in [(pace::STALE_AFTER_S, false), (pace::STALE_AFTER_S + 1, true)] {
+            let l = Limits { seven_day: w(41.2, Some(week_reset), t - age), ..Default::default() };
+            assert_eq!((limit_caption_in(Lang::En, &l, t, today).2, headline_stale(&l, t)), (old, old), "{age}");
+            let mut week = week_pace(41.2, t, 3 * 86400, Outlook::Lasts { at_reset: 75.0 });
+            week.measured_at = t - age;
+            assert_eq!(pace::icon_color(Some(&week), t) == IconColor::Gray, old, "{age}");
+        }
+        // the week was read long ago, the five hours just now: the number on the right is the week, so it is grey
+        let mixed = Limits { five_hour: w(23.5, Some(five_reset), t - 60), seven_day: w(41.2, Some(week_reset), t - 3 * 3600), ..Default::default() };
+        assert!(headline_stale(&mixed, t));
+        assert!(!headline_stale(&Limits::default(), t));
     }
 
     #[test]
@@ -3319,7 +3934,7 @@ mod tests {
         let next = local_time(r + 1);
         let l = Limits { seven_day: Some(LimitWindow { percent: 10.0, resets_at: Some(r), measured_at: Some(t - 60) }), ..Default::default() };
         let (lines, _, _) = limit_caption_in(Lang::En, &l, t, local_time(t));
-        assert!(lines[0].ends_with(&format!(" {}:{:02}", next.h, next.m)), "{lines:?} should end with {}:{:02}", next.h, next.m);
+        assert!(lines[0].contains(&format!(" {}:{:02} (in ", next.h, next.m)), "{lines:?} should say {}:{:02}", next.h, next.m);
     }
 
     #[test]
@@ -3329,6 +3944,7 @@ mod tests {
             snapshot: None,
             width: 1240,
             height: 820,
+            snapshot_scale: None,
             dark: Some(false),
             session: None,
             row: None,
@@ -3345,6 +3961,8 @@ mod tests {
             settings_drag: None,
             add_account: None,
             header_menu: false,
+            tray_menu: false,
+            refreshing: false,
         };
         let mut a = App::new(0, 1.0, &v, 0);
         a.width = 1240;
@@ -3427,12 +4045,13 @@ mod tests {
         let t = 1_796_670_000;
         let w = |percent: f64, resets_at: i64| Some(LimitWindow { percent, resets_at: Some(resets_at), measured_at: Some(t - 60) });
         let l = |five: f64| Limits { five_hour: w(five, t + 600), seven_day: w(40.0, t + 86400), ..Default::default() };
-        assert_eq!(five_hour_alert(&l(74.9), t, false), None);
-        assert_eq!(five_hour_alert(&l(80.0), t, false), Some(80.0));
+        // from 85 %, the scale of the week and the icon
+        assert_eq!(five_hour_alert(&l(84.9), t, false), None);
+        assert_eq!(five_hour_alert(&l(86.0), t, false), Some(86.0));
         // stale, past its reset, or without the week line: muted as the rest
-        assert_eq!(five_hour_alert(&l(80.0), t, true), None);
-        assert_eq!(five_hour_alert(&Limits { five_hour: w(80.0, t - 10), seven_day: w(40.0, t + 86400), ..Default::default() }, t, false), None);
-        assert_eq!(five_hour_alert(&Limits { five_hour: w(80.0, t + 600), ..Default::default() }, t, false), None);
+        assert_eq!(five_hour_alert(&l(86.0), t, true), None);
+        assert_eq!(five_hour_alert(&Limits { five_hour: w(86.0, t - 10), seven_day: w(40.0, t + 86400), ..Default::default() }, t, false), None);
+        assert_eq!(five_hour_alert(&Limits { five_hour: w(86.0, t + 600), ..Default::default() }, t, false), None);
     }
 
     #[test]
@@ -3508,6 +4127,7 @@ mod tests {
             snapshot: None,
             width: 1240,
             height: 820,
+            snapshot_scale: None,
             dark: Some(false),
             session: None,
             row: None,
@@ -3524,6 +4144,8 @@ mod tests {
             settings_drag: None,
             add_account: None,
             header_menu: false,
+            tray_menu: false,
+            refreshing: false,
         }
     }
 
@@ -3554,6 +4176,21 @@ mod tests {
         a.tick();
         assert_eq!(a.accounts.len(), 3);
         assert!(a.accounts.iter().all(|u| u.dir.starts_with(&env.root)));
+        // the demo shows a pace and a forecast in compact (README pictures): work lasts, personal reaches 100 % before
+        // its reset (an orange sentence); the own history was written only into the demo data folder
+        let t = env.now;
+        // (at the demo time, not at the time the test runs: the history is read again from the demo folder)
+        a.own_history = OwnHistory::default();
+        a.own_history.update(Some(&env.data), &a.status_files, t);
+        a.pace_key = 0;
+        a.update_paces(t);
+        let compact = |u: &Account| header_pace_lines(Lang::En, LimitsDetail::Compact, a.week_of(u), &u.limits, t, &local_time);
+        let work = compact(&a.accounts[0]);
+        assert!(work.len() == 1 && work[0].0.starts_with("lasts until reset (~") && work[0].1 == Tone::Forecast(IconColor::Green), "{work:?}");
+        let personal = compact(&a.accounts[1]);
+        assert!(personal[0].0.starts_with("reaches 100% on ") && personal[0].0.ends_with(" before reset"), "{personal:?}");
+        assert_eq!(personal[0].1, Tone::Forecast(IconColor::Orange));
+        assert!(a.week_of(&a.accounts[2]).is_none(), "an API account has no week");
         assert!(a.sessions.iter().all(|s| s.path.starts_with(&env.root)));
         // the menu never reads settings.json in the demo, and its submenu is grayed
         assert!(a.menu_accounts().iter().all(|m| !m.on));
@@ -3579,6 +4216,7 @@ mod tests {
             snapshot: None,
             width: 1240,
             height: 820,
+            snapshot_scale: None,
             dark: Some(false),
             session: None,
             row: None,
@@ -3595,6 +4233,8 @@ mod tests {
             settings_drag: None,
             add_account: None,
             header_menu: false,
+            tray_menu: false,
+            refreshing: false,
         };
         let mut a = App::new(0, scale, &v, 0);
         a.width = (1240.0 * scale) as i32;
@@ -3716,10 +4356,10 @@ mod tests {
         // a size from the transcript applies to a step with a transcript even if the result from disk comes later; without it an estimate from disk
         let frame = a.thumb_frame();
         a.image_sizes.insert(source_key(&o), (1080, 1920));
-        assert_eq!(a.thumb_height(&o2), 360, "until the transcript is read: an estimate from disk");
+        assert_eq!(a.thumb_height(&o2, 540), 360, "until the transcript is read: an estimate from disk");
         a.image_sizes.insert(source_key(&o2), (1920, 1080));
         a.image_sizes.insert(source_key(&o), (1080, 1920));
-        assert_eq!(a.thumb_height(&o2), thumbnails::thumb_dims(1920, 1080, frame.0, frame.1).1 as i32);
+        assert_eq!(a.thumb_height(&o2, 540), thumbnails::thumb_dims(1920, 1080, frame.0, frame.1).1 as i32);
         // an old error (over a minute) is retried
         a.thumb_errors.insert(thumb_key(&o2, frame), (thumbnails::ThumbError::Missing, now() - THUMB_RETRY_S - 1));
         assert!(a.thumb_request(&o2).is_some());
@@ -3956,5 +4596,390 @@ mod tests {
         let head_h = a.dp(60.0);
         assert!(a.keyboard_header().is_some_and(|(_, r)| r.y >= head_h));
         assert_eq!(i18n::t(Lang::En, Key::NoSessionsYet), "No sessions yet. Open Claude Code and type /login.");
+    }
+
+    use crate::limits::WindowKey;
+    use crate::pace::{Outlook, PaceBasis};
+
+    /// A week at `percent`, measured 10 min before `t`, resetting `resets_in` s after it, at 0.75 pp/h in 24 h.
+    fn week_pace(percent: f64, t: i64, resets_in: i64, outlook: Outlook) -> WindowPace {
+        WindowPace {
+            key: WindowKey::SevenDay,
+            percent,
+            measured_at: t - 600,
+            resets_at: t + resets_in,
+            per_3h: Some(0.4),
+            per_24h: Some(0.75),
+            window_average: Some(0.6),
+            pace: Some((0.75, PaceBasis::Day)),
+            outlook,
+            budget: Some((100.0 - percent) / (resets_in as f64 / 3600.0)),
+        }
+    }
+
+    fn limits_with_week(percent: f64, t: i64, resets_in: i64) -> Limits {
+        Limits {
+            five_hour: Some(LimitWindow { percent: 23.5, resets_at: Some(t + 600), measured_at: Some(t - 600) }),
+            seven_day: Some(LimitWindow { percent, resets_at: Some(t + resets_in), measured_at: Some(t - 600) }),
+            models: vec![("Fable".into(), LimitWindow { percent: 0.0, resets_at: Some(t + resets_in), measured_at: Some(t - 600) })],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn header_week_line_says_when_the_reset_comes() {
+        let t = 1_796_670_000;
+        let today = local_time(t);
+        let l =
+            Limits { seven_day: Some(LimitWindow { percent: 91.7, resets_at: Some(t + 86400 + 7 * 3600), measured_at: Some(t - 780) }), ..Default::default() };
+        let (lines, age, _) = limit_caption_in(Lang::En, &l, t, today);
+        let reset = i18n::reset_when(Lang::En, local_time(t + 86400 + 7 * 3600 + 30), today);
+        assert_eq!(lines, vec![format!("week · resets {reset} (in 1 d 7 h)")]);
+        assert_eq!(age, "measured 13 min ago");
+        let (sk, sk_age, _) = limit_caption_in(Lang::Sk, &l, t, today);
+        let sk_reset = i18n::tf(Lang::Sk, Key::LimitResets, &[&i18n::reset_when(Lang::Sk, local_time(t + 86400 + 7 * 3600 + 30), today)]);
+        let sk_in = i18n::tf(Lang::Sk, Key::LimitResetIn, &[&pace::duration(Lang::Sk, 86400 + 7 * 3600)]);
+        assert_eq!(sk, vec![format!("{} · {sk_reset} {sk_in}", i18n::t(Lang::Sk, Key::LimitWeek))]);
+        assert_eq!(sk_age, i18n::tf(Lang::Sk, Key::LimitMeasured, &["13 min"]));
+    }
+
+    #[test]
+    fn header_pace_lines_compact_and_full() {
+        let t = 1_796_670_000;
+        let resets_in = 30 * 3600;
+        let reaches = week_pace(88.0, t, resets_in, Outlook::Reaches { at: t + 16 * 3600, before_reset: 14 * 3600 });
+        let l = limits_with_week(88.0, t, resets_in);
+        // compact: one forecast sentence, orange because it runs out before the reset (the words say so too)
+        let c = header_pace_lines(Lang::En, LimitsDetail::Compact, Some(&reaches), &l, t, &local_time);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(c[0].0.starts_with("reaches 100% on ") && c[0].0.ends_with(", 14 h 00 min before reset"), "{c:?}");
+        assert_eq!(c[0].1, Tone::Forecast(IconColor::Orange));
+        // full: the forecast with its basis first, then pace, budget and the model week; only the forecast is coloured
+        let f = header_pace_lines(Lang::En, LimitsDetail::Full, Some(&reaches), &l, t, &local_time);
+        let texts: Vec<&str> = f.iter().map(|(s, _)| s.as_str()).collect();
+        // the basis without its number: the pace line right below gives it
+        assert!(texts[0].starts_with("forecast: at the pace of the last 24 h reaches 100% on "), "{}", texts[0]);
+        assert_eq!(texts[1], "pace: 24 h 0.8 pp/h · 3 h 0.4 pp/h · week average 0.6 pp/h");
+        assert_eq!(texts[2], "budget to reset: 0.4 pp/h to use exactly 100%");
+        assert_eq!(texts[3], "week Fable 0%");
+        assert_eq!(f.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [Tone::Forecast(IconColor::Orange), Tone::Plain, Tone::Plain, Tone::Plain]);
+        // Slovak: the same lines from the Slovak texts
+        let sk = header_pace_lines(Lang::Sk, LimitsDetail::Full, Some(&reaches), &l, t, &local_time);
+        assert_eq!(sk[1].0, i18n::tf(Lang::Sk, Key::PaceLabel, &[&pace::pace_line(Lang::Sk, &reaches)]));
+        assert_eq!(sk[0].0, i18n::tf(Lang::Sk, Key::ForecastLabel, &[&pace::forecast_text(Lang::Sk, &reaches, true, &local_time)]));
+        assert_eq!(sk[3].0, i18n::tf(Lang::Sk, Key::ModelWeek, &["Fable", "0 %"]));
+        assert_eq!(
+            header_pace_lines(Lang::Sk, LimitsDetail::Compact, Some(&reaches), &l, t, &local_time)[0].0,
+            pace::forecast_text(Lang::Sk, &reaches, false, &local_time)
+        );
+        // a forecast that lasts keeps the text colour even above 85 % (the colour never contradicts the words); red from 95 %
+        let lasts = week_pace(88.0, t, resets_in, Outlook::Lasts { at_reset: 97.0 });
+        let c = header_pace_lines(Lang::En, LimitsDetail::Compact, Some(&lasts), &l, t, &local_time);
+        assert_eq!(c, vec![("lasts until reset (~97%)".to_string(), Tone::Forecast(IconColor::Green))]);
+        let red = week_pace(96.0, t, resets_in, Outlook::Reaches { at: t + 3600, before_reset: 29 * 3600 });
+        assert_eq!(header_pace_lines(Lang::En, LimitsDetail::Compact, Some(&red), &l, t, &local_time)[0].1, Tone::Forecast(IconColor::Red));
+        // too little data: compact says so, full has the pace line and no forecast line
+        let unknown = WindowPace { per_3h: None, per_24h: None, window_average: None, pace: None, ..week_pace(20.0, t, resets_in, Outlook::Unknown) };
+        assert_eq!(header_pace_lines(Lang::En, LimitsDetail::Compact, Some(&unknown), &l, t, &local_time)[0].0, "pace not known yet");
+        let f = header_pace_lines(Lang::En, LimitsDetail::Full, Some(&unknown), &l, t, &local_time);
+        assert_eq!(f.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>()[..2], ["pace not known yet", "budget to reset: 2.7 pp/h to use exactly 100%"]);
+        // a week without any history: pace not known; past the reset of the week: nothing about the pace
+        assert_eq!(header_pace_lines(Lang::En, LimitsDetail::Compact, None, &l, t, &local_time), vec![("pace not known yet".to_string(), Tone::Plain)]);
+        let past = Limits { seven_day: Some(LimitWindow { percent: 88.0, resets_at: Some(t - 10), measured_at: Some(t - 600) }), ..Default::default() };
+        let old = week_pace(88.0, t, -10, Outlook::AfterReset);
+        assert!(header_pace_lines(Lang::En, LimitsDetail::Compact, Some(&old), &past, t, &local_time).is_empty());
+        assert!(header_pace_lines(Lang::En, LimitsDetail::Full, None, &past, t, &local_time).is_empty());
+        // a model week past its reset is left out
+        let mut gone = l.clone();
+        gone.models[0].1.resets_at = Some(t - 1);
+        assert!(!header_pace_lines(Lang::En, LimitsDetail::Full, Some(&reaches), &gone, t, &local_time).iter().any(|(s, _)| s.contains("Fable")));
+    }
+
+    #[test]
+    fn wrap_keeps_units_with_numbers() {
+        // 7 px per character
+        let m = |s: &str| s.chars().count() as i32 * 7;
+        let text = "forecast: at the pace of the last 24 h (0.3 pp/h) reaches 100% on Wed 9 Dec 22:48, 12 min before reset";
+        for width in [140, 210, 280, 420] {
+            let lines = wrap_text(text, width, &m);
+            assert_eq!(lines.join(" "), text, "nothing lost at {width}");
+            for l in &lines {
+                assert!(m(l) <= width || !l.contains(' '), "{l:?} fits {width}");
+                assert!(!l.starts_with("h ") && !l.starts_with("pp/h") && !l.starts_with("min ") && !l.starts_with("% "), "{l:?}");
+            }
+        }
+        let sk = wrap_text("dosiahne 100 % v st", 77, &m);
+        assert!(sk.iter().all(|l| !l.starts_with('%')), "{sk:?}");
+        // a Slovak date is never split ("9." at the end of a line and "12." on the next)
+        for width in [70, 98, 126, 154] {
+            let date = wrap_text("v st 9. 12. 19:57, 16 h 03 min", width, &m);
+            assert!(date.iter().any(|l| l.contains("9. 12.")), "{width}: {date:?}");
+        }
+        // day, date and time stay on one line at every width, in both languages (the time never ends up alone)
+        let full_sk = "odhad: pri tempe posledn\u{fd}ch 24 h dosiahne 100 % v st 9. 12. 19:57, 16 h 03 min pred resetom";
+        let full_en = "forecast: at the pace of the last 24 h reaches 100% on Wed 9 Dec 19:57, 16 h 3 min before reset";
+        for (text, group) in [(full_sk, "v st 9. 12. 19:57,"), (full_en, "Wed 9 Dec 19:57,")] {
+            for width in (16..=110).map(|c| c * 7) {
+                let lines = wrap_text(text, width, &m);
+                assert_eq!(lines.join(" "), text, "nothing lost at {width}");
+                assert!(lines.iter().any(|l| l.contains(group)), "{width}: {lines:?}");
+                assert!(lines.iter().all(|l| !l.starts_with("19:57")), "{width}: {lines:?}");
+            }
+        }
+        // a duration is never split ("17 h" at the end of a line and "19 min" on the next, seen at 1240 px)
+        let reaches = "odhad: pri tempe posledn\u{fd}ch 24 h dosiahne 100 % v st 9. 12. 18:41, 17 h 19 min pred resetom";
+        for width in (20..=110).map(|c| c * 7) {
+            let lines = wrap_text(reaches, width, &m);
+            assert_eq!(lines.join(" "), reaches, "nothing lost at {width}");
+            assert!(lines.iter().any(|l| l.contains("17 h 19 min")), "{width}: {lines:?}");
+        }
+        // the estimate in brackets never stands alone on a line ("(~97 %)" under the Slovak "lasts until reset", seen
+        // at 760 px)
+        let lasts_sk = "odhad: pri tempe posledn\u{fd}ch 24 h vydr\u{17e}\u{ed} do resetu (~97 %)";
+        let lasts_en = "forecast: at the pace of the last 24 h lasts until reset (~97%)";
+        for text in [lasts_sk, lasts_en] {
+            for width in (8..=80).map(|c| c * 7) {
+                let lines = wrap_text(text, width, &m);
+                assert_eq!(lines.join(" "), text, "nothing lost at {width}");
+                assert!(lines.iter().all(|l| !l.starts_with("(~")), "{width}: {lines:?}");
+            }
+        }
+        // the reset in the week line, and a weekday-like word that is not followed by a date wraps as before
+        let reset = wrap_text("week · resets Thu 10 Dec 12:00 (in 1 d 18 h)", 140, &m);
+        assert!(reset.iter().any(|l| l.contains("Thu 10 Dec 12:00")), "{reset:?}");
+        assert_eq!(wrap_text("po resete", 42, &m), vec!["po".to_string(), "resete".to_string()]);
+        assert_eq!(wrap_text("", 100, &m), Vec::<String>::new());
+        assert_eq!(wrap_text("averyveryverylongword", 20, &m), vec!["averyveryverylongword".to_string()]);
+    }
+
+    #[test]
+    fn header_grows_with_pace_lines_and_hits_follow_all_scales() {
+        let t = 1_796_670_000;
+        let resets_in = 30 * 3600;
+        for scale in [1.0f32, 1.5, 2.0] {
+            let mut heights = Vec::new();
+            for detail in [LimitsDetail::Compact, LimitsDetail::Full] {
+                let mut a = App::new(0, scale, &options(None), 0);
+                (a.width, a.height) = ((1240.0 * scale) as i32, (820.0 * scale) as i32);
+                a.config.limits_detail = detail;
+                a.config.show_costs = false;
+                let mut first = Account::sample(r"C:\Users\J\.claude-work", "work");
+                first.is_new = true;
+                first.limits = limits_with_week(88.0, t, resets_in);
+                let mut second = Account::sample(r"C:\Users\J\.claude-home", "home");
+                second.is_new = true;
+                a.accounts = vec![first.clone(), second];
+                a.last_activity = vec![None, None];
+                a.paces.insert(first.id.clone(), vec![week_pace(88.0, t, resets_in, Outlook::Reaches { at: t + 16 * 3600, before_reset: 14 * 3600 })]);
+                let canvas = Canvas::new(a.width, a.height).unwrap();
+                a.draw_left(&canvas, t);
+                let headers: Vec<(Rect, usize)> = a.hits_left.iter().filter_map(|(o, k)| if let Hit::Header(i) = k { Some((*o, *i)) } else { None }).collect();
+                assert_eq!(headers.iter().map(|h| h.1).collect::<Vec<_>>(), [0, 1], "scale {scale}");
+                let (r0, r1) = (headers[0].0, headers[1].0);
+                // the header of the first account reaches down to its last line, the second one starts below it
+                let y_end = a.draw_limits_header(&canvas, &first, r0.y + a.dp(6.0), t, local_time(t));
+                assert_eq!(r0.y + r0.h, y_end, "scale {scale} {detail:?}: the hit ends where the header ends");
+                assert!(r1.y > r0.y + r0.h, "scale {scale}");
+                // a right click on the last line (the five-hour line) still opens the menu of this account
+                let last_line = y_end - a.dp(24.0) + a.dp(9.0);
+                assert_eq!(a.header_at(r0.x + r0.w / 2, last_line), Some(0), "scale {scale} {detail:?}");
+                assert_eq!(a.header_at(r0.x + r0.w / 2, r0.y + r0.h + 1), None);
+                heights.push(r0.h);
+            }
+            // full: a forecast over two lines or more, pace, budget and the model week; at least four lines more
+            assert!(heights[1] - heights[0] >= 3 * (17.0 * scale).round() as i32, "scale {scale}: {heights:?}");
+        }
+    }
+
+    #[test]
+    fn usage_icon_and_tip_follow_the_settings() {
+        let t = now();
+        let mut a = App::new(0, 1.0, &options(None), 0);
+        (a.home, a.env_config_dir, a.data_dir) = (None, None, None);
+        let mut work = Account::sample(r"C:\Users\J\.claude-work", "work");
+        work.is_new = true;
+        work.limits_key = "work".into();
+        let mut home = Account::sample(r"C:\Users\J\.claude-home", "home");
+        home.is_new = true;
+        let mut api = Account::sample(r"C:\Users\J\.claude-billing", "api");
+        api.kind = crate::config::AccountKind::Api;
+        a.accounts = vec![work.clone(), home.clone(), api];
+        a.last_activity = vec![None, None, None];
+        // nothing known: the old tip, the logo
+        a.update_tray(t);
+        assert_eq!((a.tip.as_str(), a.usage_hicon, a.usage_icon.clone()), ("TrayHawk", 0, None));
+        a.paces.insert(work.id.clone(), vec![week_pace(41.2, t, 76 * 3600, Outlook::Lasts { at_reset: 75.0 })]);
+        a.paces.insert(home.id.clone(), vec![week_pace(88.0, t, 30 * 3600, Outlook::Reaches { at: t + 16 * 3600, before_reset: 14 * 3600 })]);
+        // the logo with the accounts in the tip (one line each, API accounts left out)
+        a.update_tray(t);
+        assert_eq!(a.usage_hicon, 0);
+        let lines: Vec<&str> = a.tip.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", a.tip);
+        // in the order of the window (equal order: as found); other tests switch the global language, so either one
+        let en_or_sk = |line: &str, en: &str, sk: &str| line.starts_with(en) || line.starts_with(sk);
+        assert!(en_or_sk(lines[0], "work 41.2% · ", "work 41,2 % · ") && en_or_sk(lines[1], "home 88% · ", "home 88 % · "), "{}", a.tip);
+        assert!(lines[1].contains(i18n::t(Lang::En, Key::TipOver85)) || lines[1].contains(i18n::t(Lang::Sk, Key::TipOver85)), "{}", a.tip);
+        assert!(a.tip.encode_utf16().count() <= pace::TOOLTIP_MAX);
+        // the number: the highest week by default, orange (over 85 % and runs out before the reset)
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 256);
+        a.config.tray_icon = TrayIcon::Usage;
+        a.update_tray(t);
+        assert_eq!(a.usage_icon, Some((Some("88".into()), IconColor::Orange, size)));
+        let first = a.usage_hicon;
+        assert_ne!(first, 0);
+        // nothing changed: the same handle (no new icon every second)
+        a.update_tray(t);
+        assert_eq!(a.usage_hicon, first);
+        // the account from the settings, by its limits key or name in any case
+        a.config.tray_usage_account = Some("WORK".into());
+        a.update_tray(t);
+        assert_eq!(a.usage_icon, Some((Some("41".into()), IconColor::Green, size)));
+        assert_ne!(a.usage_hicon, first);
+        a.config.tray_usage_account = Some("home".into());
+        a.update_tray(t);
+        assert_eq!(a.usage_icon.as_ref().map(|k| k.1), Some(IconColor::Orange));
+        // a reading just under 2 hours old keeps its colour, older than 2 hours: grey with its number
+        a.paces.get_mut(&home.id).unwrap()[0].measured_at = t - 2 * 3600 + 60;
+        a.update_tray(t);
+        assert_eq!(a.usage_icon.as_ref().map(|k| k.1), Some(IconColor::Orange));
+        a.paces.get_mut(&home.id).unwrap()[0].measured_at = t - 2 * 3600 - 60;
+        a.update_tray(t);
+        assert_eq!(a.usage_icon, Some((Some("88".into()), IconColor::Gray, size)));
+        // waiting sessions come first in the tip
+        a.tip_waiting = 2;
+        a.update_tray(t);
+        assert!(a.tip.starts_with("TrayHawk: 2 waiting\n") || a.tip.starts_with(&format!("{}\n", i18n::tf(Lang::Sk, Key::TipWaiting, &["2"]))), "{}", a.tip);
+        assert!(a.tip.encode_utf16().count() <= pace::TOOLTIP_MAX);
+        // back to the logo: no own icon any more
+        a.config.tray_icon = TrayIcon::Logo;
+        a.update_tray(t);
+        assert_eq!((a.usage_hicon, a.usage_icon.clone()), (0, None));
+        assert_eq!(a.tray_hicon(), a.icon);
+    }
+
+    #[test]
+    fn tip_is_cut_to_what_the_tray_holds() {
+        assert_eq!(fit_tip(None, "a\nb"), "a\nb");
+        assert_eq!(tip_room(None), pace::TOOLTIP_MAX);
+        assert_eq!(tip_room(Some("TrayHawk: 1 waiting")), pace::TOOLTIP_MAX - 20);
+        // a third account is left out whole, "…" says more follows
+        let (a1, a2) = ("a".repeat(60), "b".repeat(60));
+        let t = fit_tip(None, &format!("{a1}\n{a2}\n{}", "c".repeat(40)));
+        assert_eq!(t, format!("{a1}\n{a2}\n\u{2026}"));
+        // a surrogate pair is never cut in half
+        let emoji = "\u{1F600}".repeat(100);
+        assert!(!fit_tip(None, &emoji).contains('\u{fffd}'));
+    }
+
+    /// The tip of the demo accounts (and longer ones) under "TrayHawk: N waiting": the first line counts before the
+    /// cut, so every account line is whole and never ends in the middle of a word.
+    #[test]
+    fn tip_with_waiting_line_keeps_whole_account_lines() {
+        let t = 1_796_670_000;
+        let lasts = week_pace(41.2, t, 76 * 3600, Outlook::Lasts { at_reset: 75.0 });
+        let reaches = week_pace(88.0, t, 30 * 3600, Outlook::Reaches { at: t + 16 * 3600, before_reset: 14 * 3600 });
+        let spent = week_pace(100.0, t, 20 * 3600, Outlook::Spent);
+        let names = ["work", "personal", "alice \u{b7} personal (Claude app)", "bob.second-account", "A rather long account name for the tip"];
+        let weeks = [&lasts, &reaches, &spent, &reaches, &lasts];
+        for lang in [Lang::En, Lang::Sk] {
+            for n in 2..=5 {
+                for waiting in [None, Some(1usize), Some(12)] {
+                    let first = waiting.map(|w| i18n::tf(lang, Key::TipWaiting, &[&w.to_string()]));
+                    let list: Vec<(&str, Option<&WindowPace>)> = (0..n).map(|i| (names[i], Some(weeks[i]))).collect();
+                    let accounts = pace::tooltip_within(lang, &list, t, &local_time, tip_room(first.as_deref()));
+                    let tip = fit_tip(first.clone(), &accounts);
+                    assert!(tip.encode_utf16().count() <= pace::TOOLTIP_MAX, "{tip}");
+                    let mut lines: Vec<&str> = tip.lines().collect();
+                    if let Some(f) = &first {
+                        assert_eq!(lines.remove(0), f.as_str());
+                    }
+                    let last = lines.len() - 1;
+                    for (i, line) in lines.iter().enumerate() {
+                        let whole = (0..n).any(|k| (0..=2).any(|lv| pace::tooltip_line_at_level(lang, names[k], Some(weeks[k]), t, &local_time, lv) == *line));
+                        assert!(whole || (i == last && *line == "\u{2026}"), "{lang:?} {n} {waiting:?}: {line:?} in\n{tip}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_runs_once_and_reports() {
+        let mut a = App::new(0, 1.0, &options(None), 0);
+        (a.home, a.env_config_dir, a.data_dir) = (None, None, None);
+        assert_eq!(a.refresh_state(), tray_menu::Refresh::Off);
+        assert!(!a.start_refresh(), "nothing set: nothing runs");
+        let wait = |a: &mut App| {
+            for _ in 0..200 {
+                if a.take_refresh() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            false
+        };
+        // a program that ends at once with 0: the CSV is read again, no error
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        a.config.limits_refresh_command = Some(vec![format!("{system}\\System32\\hostname.exe")]);
+        a.csv_mtime = Some(std::time::SystemTime::UNIX_EPOCH);
+        assert_eq!(a.refresh_state(), tray_menu::Refresh::Ready);
+        let idle = a.compute_signature(1_796_670_000);
+        assert!(a.start_refresh());
+        assert_eq!(a.refresh_state(), tray_menu::Refresh::Running);
+        // the window says that it runs (and redraws for it)
+        assert!(a.refreshing());
+        assert_ne!(idle, a.compute_signature(1_796_670_000));
+        assert_eq!(caption_age(Lang::Sk, "meranie pred 4 min".into(), a.refreshing()), "obnovujem\u{2026}");
+        assert_eq!(caption_age(Lang::En, "measured 4 min ago".into(), a.refreshing()), "refreshing\u{2026}");
+        assert_eq!(caption_age(Lang::En, "measured 4 min ago".into(), false), "measured 4 min ago");
+        assert!(!a.start_refresh(), "a second click while it runs starts nothing");
+        assert!(wait(&mut a));
+        assert!(!a.refreshing());
+        assert_eq!((a.refresh_error.as_deref(), a.refresh_state()), (None, tray_menu::Refresh::Ready));
+        assert_eq!(a.csv_mtime, None, "the limits CSV is read again");
+        assert!(!a.take_refresh());
+        // a program that is not there: the error is kept for the window and named
+        a.config.limits_refresh_command = Some(vec!["trayhawk-no-such-program-xyz".into()]);
+        assert!(a.start_refresh());
+        assert!(wait(&mut a));
+        let e = a.refresh_error.clone().unwrap();
+        // (other tests switch the global language: the text is one of the two)
+        // the cause in the language of the interface, never English inside a Slovak sentence
+        let cause = RefreshError::NotFound("trayhawk-no-such-program-xyz".into());
+        assert!(
+            e == i18n::tf(Lang::En, Key::RefreshFailed, &[&cause.text_in(Lang::En)])
+                || e == i18n::tf(Lang::Sk, Key::RefreshFailed, &[&cause.text_in(Lang::Sk)]),
+            "{e}"
+        );
+        // the error line redraws the window
+        let with_error = a.compute_signature(1_796_670_000);
+        let kept = a.refresh_error.take();
+        assert_ne!(with_error, a.compute_signature(1_796_670_000));
+        a.refresh_error = kept;
+        // the next start clears the old error
+        assert!(a.start_refresh() && a.refresh_error.is_none());
+        assert!(wait(&mut a));
+        // never in the demo
+        a.demo = Some(PathBuf::from("C:\\demo"));
+        assert_eq!(a.refresh_state(), tray_menu::Refresh::Off);
+        assert!(!a.start_refresh());
+    }
+
+    #[test]
+    fn signature_follows_detail_and_pace() {
+        let t = 1_796_670_000;
+        let mut a = App::new(0, 1.0, &options(None), 0);
+        let mut u = Account::sample(r"C:\Users\J\.claude-work", "work");
+        u.is_new = true;
+        a.accounts = vec![u.clone()];
+        let before = a.compute_signature(t);
+        a.config.limits_detail = LimitsDetail::Full;
+        let full = a.compute_signature(t);
+        assert_ne!(before, full);
+        a.paces.insert(u.id.clone(), vec![week_pace(41.2, t, 76 * 3600, Outlook::Lasts { at_reset: 75.0 })]);
+        let with_pace = a.compute_signature(t);
+        assert_ne!(full, with_pace);
+        a.paces.get_mut(&u.id).unwrap()[0].outlook = Outlook::Lasts { at_reset: 76.0 };
+        assert_ne!(with_pace, a.compute_signature(t));
     }
 }

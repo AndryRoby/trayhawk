@@ -21,6 +21,7 @@ fn work_dir(name: &str) -> PathBuf {
 fn run(dir: &Path, config: Option<&Path>, data: &Path, args: &[&str], stdin: &[u8]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_trayhawk"));
     c.arg("statusline").args(args).env("TRAYHAWK_DATA_DIR", data).env("USERPROFILE", dir.join("home")).env_remove("MSYSTEM");
+    c.current_dir(dir).env("TRAYHAWK_THEN_SECONDS", "600");
     match config {
         Some(cfg) => c.env("CLAUDE_CONFIG_DIR", cfg),
         None => c.env_remove("CLAUDE_CONFIG_DIR"),

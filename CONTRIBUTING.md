@@ -22,9 +22,11 @@ The text you agree to is the [Developer Certificate of Origin 1.1](https://devel
 
 ## Tests
 
-- `cargo test --release` must pass.
+- `cargo test --release` must pass. Some tests start `cmd`, Windows PowerShell and, if it is installed, Git Bash, as Claude
+  Code does.
 - Tests write only under `std::env::temp_dir().join("trayhawk")`. They never touch a real `.claude*` folder,
-  `%APPDATA%\TrayHawk`, `%LOCALAPPDATA%\TrayHawk` or the registry.
+  `%APPDATA%\TrayHawk`, `%LOCALAPPDATA%\TrayHawk`, the registry or the source folder. A test that starts PowerShell with a
+  made-up home sets `PSModuleAnalysisCachePath`, otherwise PowerShell leaves its module list in the working folder.
 - Add a test for every fix and every new behavior. A new structure for Win32 gets a `size_of` test.
 
 ## Dependencies

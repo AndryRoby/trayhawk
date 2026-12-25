@@ -1,5 +1,5 @@
-// The menu of the tray icon (right click): Show, Settings, Enable limits and alerts (one item per account), Open config
-// folder, Quit. Only the item list and the command ids live here (no Win32), so the tests cover them; the window builds
+// The menu of the tray icon (right click): Show, Refresh limits now (only with limits_refresh_command), Settings, Enable
+// limits and alerts (one item per account), Open config folder, Quit. Only the item list and the command ids live here (no Win32), so the tests cover them; the window builds
 // the Win32 menu from the list and runs the command.
 use crate::i18n::{t, tf, Key, Lang};
 use crate::setup::Plan;
@@ -9,6 +9,7 @@ const ID_SHOW: u32 = 1;
 const ID_SETTINGS: u32 = 2;
 const ID_OPEN_CONFIG: u32 = 3;
 const ID_QUIT: u32 = 4;
+const ID_REFRESH: u32 = 6;
 /// Account i of the "Enable limits and alerts" submenu has the id TOGGLE_BASE + i.
 const TOGGLE_BASE: u32 = 100;
 const TOGGLE_MAX: u32 = 900;
@@ -58,6 +59,8 @@ pub enum MenuCmd {
     Toggle(usize),
     OpenConfigFolder,
     Quit,
+    /// Run `limits_refresh_command` (crate::refresh).
+    RefreshLimits,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -91,9 +94,30 @@ pub struct MenuAccount {
     pub partial: bool,
 }
 
+/// "Refresh limits now" in the menu: not there without `limits_refresh_command`, grayed ("Refreshing limits…") while the
+/// command runs, so a second click cannot start a second process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refresh {
+    Off,
+    Ready,
+    Running,
+}
+
 /// The menu in the current language.
-pub fn build(accounts: &[MenuAccount], cli_found: bool, demo: bool) -> Vec<MenuItem> {
-    build_in(crate::i18n::lang(), accounts, cli_found, demo)
+pub fn build(accounts: &[MenuAccount], cli_found: bool, demo: bool, refresh: Refresh) -> Vec<MenuItem> {
+    let lang = crate::i18n::lang();
+    with_refresh(lang, build_in(lang, accounts, cli_found, demo), refresh)
+}
+
+/// The menu with "Refresh limits now" under Show (only when the command is set).
+pub fn with_refresh(lang: Lang, mut items: Vec<MenuItem>, refresh: Refresh) -> Vec<MenuItem> {
+    let item = match refresh {
+        Refresh::Off => return items,
+        Refresh::Ready => MenuItem::command(ID_REFRESH, t(lang, Key::MenuRefreshLimits)),
+        Refresh::Running => MenuItem { enabled: false, ..MenuItem::command(ID_REFRESH, t(lang, Key::MenuRefreshRunning)) },
+    };
+    items.insert(1.min(items.len()), item);
+    items
 }
 
 /// The menu in a given language. Without trayhawk-cli.exe next to the exe, and in the demo, the submenu has one grayed note.
@@ -141,6 +165,7 @@ pub fn command(id: u32) -> Option<MenuCmd> {
         ID_SETTINGS => Some(MenuCmd::Settings),
         ID_OPEN_CONFIG => Some(MenuCmd::OpenConfigFolder),
         ID_QUIT => Some(MenuCmd::Quit),
+        ID_REFRESH => Some(MenuCmd::RefreshLimits),
         i if (TOGGLE_BASE..TOGGLE_MAX).contains(&i) => Some(MenuCmd::Toggle((i - TOGGLE_BASE) as usize)),
         _ => None,
     }
@@ -250,6 +275,32 @@ mod tests {
         for (i, c) in m[2].children.iter().enumerate() {
             assert_eq!(command(c.id), Some(MenuCmd::Toggle(i)));
         }
+    }
+
+    #[test]
+    fn refresh_item_only_when_set_en_sk() {
+        let texts = |v: &[MenuItem]| v.iter().map(|i| i.text.clone()).collect::<Vec<_>>();
+        // not set: the menu is exactly the one without the item
+        let base = build_in(Lang::En, &accounts(), true, false);
+        assert_eq!(with_refresh(Lang::En, base.clone(), Refresh::Off), base);
+        assert!(!texts(&base).iter().any(|s| s.contains("Refresh")));
+        // set: under Show, its id runs the command, nothing else moves
+        let m = with_refresh(Lang::En, base.clone(), Refresh::Ready);
+        assert_eq!(texts(&m), ["Show", "Refresh limits now", "Settings", "Enable limits and alerts", "Open config folder", "", "Quit"]);
+        assert!(m[1].enabled && !m[1].checked && m[1].children.is_empty());
+        assert_eq!(command(m[1].id), Some(MenuCmd::RefreshLimits));
+        assert_eq!(m[3].children, base[2].children);
+        // running: grayed, so a second click does not start a second process
+        let r = with_refresh(Lang::En, base, Refresh::Running);
+        assert_eq!((r[1].text.as_str(), r[1].enabled), ("Refreshing limits\u{2026}", false));
+        // Slovak: the same place, the Slovak texts
+        let sk = with_refresh(Lang::Sk, build_in(Lang::Sk, &accounts(), true, false), Refresh::Ready);
+        assert_eq!(sk[1].text, t(Lang::Sk, Key::MenuRefreshLimits));
+        assert_ne!(sk[1].text, "Refresh limits now");
+        assert_eq!(with_refresh(Lang::Sk, build_in(Lang::Sk, &accounts(), true, false), Refresh::Running)[1].text, t(Lang::Sk, Key::MenuRefreshRunning));
+        // in the demo too (the demo never sets a command, the window decides that)
+        assert_eq!(with_refresh(Lang::En, build_in(Lang::En, &accounts(), true, true), Refresh::Ready).len(), 7);
+        assert_eq!(command(6), Some(MenuCmd::RefreshLimits));
     }
 
     #[test]

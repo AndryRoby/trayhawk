@@ -1,259 +1,192 @@
 # TrayHawk
 
-A small native Windows tray app that shows all your Claude Code sessions and accounts live, step by step.
+See which Claude Code session is waiting for you, and whether this week's limit will last until it resets.
 
-![TrayHawk showing three demo accounts, their sessions, the usage limits and the live timeline of one session](docs/demo.gif)
+A small native Windows tray app that shows all your Claude Code sessions and accounts live, step by step. It makes no
+network calls and never reads a token. Windows 10 and 11, x64, MIT license.
 
-[Download](https://github.com/AndryRoby/trayhawk/releases/latest) · Windows 10 and 11 · MIT
+**[Download the latest release](https://github.com/AndryRoby/trayhawk/releases/latest)** ·
+[Turn on alerts and limits](#turn-on-alerts-and-limits) · [Uninstall](#uninstall)
 
-## Why TrayHawk?
+![A session of the personal account starts waiting for approval, its week reaches 100% before the reset, and the tray icon shows the percent](docs/demo.gif)
 
-| You want ... | TrayHawk ... |
-| --- | --- |
-| All your accounts at once | lists every `.claude*` folder in your profile, `CLAUDE_CONFIG_DIR` and any folder you add, with every session newest first |
-| To know when a session waits for you | shows an orange dot for "waiting for approval" and a blue dot for "waiting for your reply", plus one tray balloon per wait (needs the hooks, see below) |
-| The 5-hour and 7-day limits without a token | takes them from the status line that Claude Code already runs; it never reads a token or calls a service |
-| Tokens and cost | adds them up from the transcripts on disk, per session and per month, labeled "API-equivalent" on a subscription |
-| A small native program | two exes (the 1.5 MB window app and a 0.6 MB console helper) written in Rust against the Win32 API, with no runtime, no browser engine and no third-party crates |
-| No network | makes no network call at all, not even an update check |
+All pictures show made-up demo data. `trayhawk.exe --demo` shows the same data on your PC and reads nothing of yours. To end
+it, right-click its tray icon and pick **Quit**.
 
-## Features
+## What you see
 
-- Every account and every session in one window, with a running marker for sessions that work right now.
-- Several accounts: add one with a click, sign in once with `/login`, open Claude Code with it from TrayHawk, and drag
-  the accounts into your own order.
-- A live timeline of the selected session: prompt, commands, files read, written and edited, searches, web searches,
-  agents and workflows it started, skills it loaded, thinking (shown as a step, never its content) and errors.
-- Agents (sub-agents) of a session with their own steps.
-- Waiting alerts: approval and reply states from Claude Code hooks, shown in the window and as a tray balloon.
-- Usage limits (5 hours and 7 days, when each resets, how old the value is), logged to a CSV file if you want.
-- Tokens and API-equivalent cost per session and per month, and the share of a monthly budget for API key accounts.
-- Image thumbnails of images that Claude read, taken from the transcript.
-- A real scrollbar for long sessions, mouse wheel, touchpad and keyboard.
-- Search (Ctrl+F) across session titles and steps, with matching steps highlighted and F3 to jump between them.
-- Tray icon, English and Slovak, light and dark, per-monitor DPI.
-- Secret-looking strings in prompts and commands are masked before they are shown.
+**A session waits for you.** An orange dot and "waiting for approval", or a blue dot and "waiting for your reply", next
+to the session, and one tray balloon per wait. Needs the hooks, which you [turn on once per account](#turn-on-alerts-and-limits).
 
-## Screenshots
+<img src="docs/waiting.png" width="560" alt="Session list: Migrate the photo library to the new folder layout, waiting for approval, in orange">
+
+**Will the week last?** Under each subscription account: how much of the week is used, when it resets and a forecast.
+It turns orange when the week runs out before the reset at your current pace.
+
+<img src="docs/forecast.png" width="560" alt="Account header: 88.0%, week resets Wed 9 Dec 2:00, reaches 100% on Tue 8 Dec 12:01, 13 h 59 min before reset, in orange">
+
+**The number in the tray.** If you like, the week's percent of one account replaces the logo, in the colour of the
+forecast.
+
+<img src="docs/tray-icons.png" width="560" alt="Tray icons on a dark and a light taskbar: 41 in green, 88 in orange, 97 in red, 63 in grey">
+
+**Every step, live.** The prompt, commands, files read and edited, searches, agents and their own steps, images and
+errors of the session you select.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-  <img alt="The TrayHawk window with demo data: accounts and sessions on the left, the timeline of a session on the right" src="docs/screenshot-light.png">
+  <img alt="The TrayHawk window: accounts and sessions on the left, the timeline of one session on the right" src="docs/screenshot-light.png">
 </picture>
+
+Also in the window:
+
+- every `.claude*` folder in your profile, `CLAUDE_CONFIG_DIR` and any folder you add, with the sessions of the last 3 days;
+- tokens and cost per session and per month, labeled "API-equivalent" on a subscription, and a monthly budget for API key accounts;
+- search (Ctrl+F) across titles and steps;
+- English and Slovak, light and dark, sharp on every display scale;
+- strings that look like keys or tokens are masked before they are shown.
 
 ## Install
 
-Download the zip from [Releases](https://github.com/AndryRoby/trayhawk/releases/latest), unpack it and run `trayhawk.exe`.
+1. Download the zip from [Releases](https://github.com/AndryRoby/trayhawk/releases/latest) and unpack it into a folder that will stay, for example `C:\Users\alice\TrayHawk`.
+2. Run `trayhawk.exe`. The exe is not code signed, so Windows SmartScreen may stop it once: click "More info", then "Run anyway".
 
-The exe is not code signed, so Windows SmartScreen may stop it once. Click "More info", then "Run anyway".
+Your sessions show right away. Keep `trayhawk-cli.exe` next to `trayhawk.exe`: it is the console twin for the status
+line, the hooks and the commands below. No other runtime is needed.
 
-The zip also holds `trayhawk-cli.exe`, the console twin used for the status line, the hooks and the commands below. Keep
-the two files together. A second start of `trayhawk.exe` only brings the running window to the front. There is no winget
-package yet.
+Closing the window does not quit TrayHawk: it stays in the tray, so the alerts keep coming. **Quit** is in the right-click
+menu of the tray icon. Windows 11 may keep a new icon behind the small arrow next to the clock, drag it out to see it.
 
-### Optional
+- **Check the download:** compare `Get-FileHash` of the zip with the line in `SHA256SUMS` from the same release page.
+- **Start with Windows:** tick it in Settings.
+- **Update:** right-click the tray icon, pick **Quit**, unpack the new zip over the old files in the same folder and start it
+  again. Your settings, your order of accounts and the alerts and limits you turned on stay.
+- **Build it yourself:** `cargo build --release` with the toolchain pinned in `rust-toolchain.toml`. There are no third-party
+  crates, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-- To check the download, compare `Get-FileHash` of the zip with the line in `SHA256SUMS` from the same release page.
-- To build it yourself: install Rust with rustup and run `cargo build --release` (the toolchain pinned in
-  `rust-toolchain.toml` is 1.93.0); both exes land in `target\release`. There are no third-party crates, see
-  CONTRIBUTING.md.
-- To start it with Windows, tick "Start with Windows" in Settings (it puts a shortcut to `trayhawk.exe --tray` into your
-  Startup folder, `shell:startup`; no registry entry).
+## Turn on alerts and limits
+
+Claude Code tells only its own hooks when it waits for you, and hands the usage limits only to its own status line.
+TrayHawk can add itself to both. Nothing changes until you agree.
+
+Right-click the tray icon, open **Enable limits and alerts** and pick an account. TrayHawk shows the exact list of
+changes and asks first. Or use PowerShell in the folder with the exe:
+
+```
+.\trayhawk-cli setup --dir "$env:USERPROFILE\.claude"          # prints the plan, changes nothing
+.\trayhawk-cli setup --dir "$env:USERPROFILE\.claude" --yes    # applies it
+.\trayhawk-cli status --dir "$env:USERPROFILE\.claude"         # on, off or partial
+.\trayhawk-cli undo --dir "$env:USERPROFILE\.claude" --yes     # puts the file back
+```
+
+In Command Prompt write `trayhawk-cli` without `.\`, `%USERPROFILE%` instead of `$env:USERPROFILE`, and leave out the notes after `#`.
+
+What changes in the `settings.json` of that account folder:
+
+- a backup `settings.json.trayhawk-backup-<YYYYMMDD-HHMMSS>` is made in the same folder first (a missing file is created);
+- one hook entry is added after your own hooks for each of `Notification`, `PermissionRequest`, `UserPromptSubmit`,
+  `Stop`, `StopFailure`, `SessionStart` and `SessionEnd`;
+- the status line runs TrayHawk, and then your own status line command with the same input, if you have one.
+
+Everything else in the file stays byte for byte the same. It takes effect in new Claude Code sessions, and the limits
+appear after the first reply. The hook keeps only the session id, the event name, the notification type, the time and a
+sub-agent's id, and always exits with 0, so it never blocks Claude Code.
+
+**Undo:** pick the same account again in the tray menu. When `settings.json` has not changed since, the exact old bytes
+come back; when you edited it, only TrayHawk's entries are removed and your edits stay. All the details, and how to set
+it up by hand, are in [docs/limits.md](docs/limits.md).
+
+## Limits and forecast
+
+- **Forecast:** "reaches 100% on Tue 8 Dec 12:01, 13 h 59 min before reset" or "lasts until reset (~75%)", at the pace of the
+  last 24 hours. With too few readings it uses the week average, then the last 3 hours, or says "pace not known yet".
+- **Week details** in Settings: Compact shows that one sentence. Full also shows the pace in percentage points per hour,
+  how fast you can go to use exactly 100% by the reset, and the weeks of single models.
+- **Tray icon** in Settings: the logo, or the week's percent of the account with the highest week or of one you pick.
+- **Tooltip** of the tray icon: the subscription accounts with their week, pace and forecast, as many as fit into the 127
+  characters Windows allows.
+
+| Colour | When |
+| --- | --- |
+| Red | 95% or more, or used up |
+| Orange | 85% or more, or it runs out before the reset at this pace |
+| Your Windows accent colour (green in the tray icon) | otherwise |
+| Grey | the reading is older than 2 hours |
+
+How the pace is worked out, limits from your own CSV file and "Refresh limits now" are in [docs/limits.md](docs/limits.md#pace-and-forecast).
 
 ## Use
 
-- Click the tray icon to show the window, click again to hide it.
-- Right-click the tray icon for the menu: Show, Settings, Enable limits and alerts (one entry per account), Open config
-  folder, Quit.
-- In the window: Up and Down arrows, PgUp, PgDn, Home and End scroll; F5 reloads; Ctrl+, or the gear on the right of
-  the TrayHawk title opens Settings.
-- Right-click an account header for Open Claude Code, Open folder and Settings (Shift+F10 on the account of the
-  selected session).
-- Search: Ctrl+F opens the search field. The list keeps only sessions whose title or steps match (case and accents do
-  not matter) and the timeline highlights matching steps. F3 or Enter jumps to the next match, Shift+F3 or Shift+Enter
-  to the previous one (with no match in the selected session, to the next matching session). Esc closes the search and
-  shows everything again. Ctrl+V pastes the first line of the clipboard.
-- `trayhawk.exe --demo` shows made-up accounts and sessions and reads nothing of yours.
-- `trayhawk.exe --tray` starts with no window, only the tray icon.
-
-## Limits and waiting alerts
-
-Claude Code hands its usage limits only to its own status line, and tells hooks when it waits for you. TrayHawk can set
-both up for you. Nothing is changed until you agree.
-
-**What changes.** In the `settings.json` of one account folder (for example `C:\Users\alice\.claude`) TrayHawk
-
-- copies the file first to `settings.json.trayhawk-backup-<YYYYMMDD-HHMMSS>` in the same folder (a missing file is
-  created instead, and Undo deletes it again);
-- adds one hook entry to each of `Notification`, `PermissionRequest`, `UserPromptSubmit`, `Stop`, `StopFailure`,
-  `SessionStart` and `SessionEnd`, after your own hooks:
-
-  ```json
-  { "type": "command", "command": "C:\\Users\\alice\\TrayHawk\\trayhawk-cli.exe", "args": ["hook", "--config-dir", "C:\\Users\\alice\\.claude"], "timeout": 5 }
-  ```
-
-- sets the status line to run TrayHawk (if you already have a status line, TrayHawk runs first and then yours with the
-  same input, and your `padding` and other fields stay):
-
-  ```json
-  "statusLine": { "type": "command", "command": "C:/Users/alice/TrayHawk/trayhawk-cli.exe statusline --config-dir C:/Users/alice/.claude" }
-  ```
-
-  The same command runs in Git Bash and in PowerShell, so installing Git for Windows later does not break it: forward
-  slashes, no quotes (a folder with a space is written with its 8.3 short name), and your own command, if any, goes
-  after `--then-base64` in base64url.
-
-Every other key, its order, the indentation and the line ends stay byte for byte the same. A file with comments or
-trailing commas is refused. The change applies to new Claude Code sessions. The hook saves only the session id, the event
-name, the notification type, the time and a sub-agent's id, takes about 10 ms (median 9.5 ms, p95 11.8 ms over 30 runs) and always exits
-with 0, so it never blocks Claude Code.
-
-**Turn it on.** Right-click the tray icon, open "Enable limits and alerts" and pick an account. TrayHawk shows the exact
-list of changes and asks first. Or from a console, next to the exe:
-
-```
-trayhawk-cli setup --dir "%USERPROFILE%\.claude"          # prints the plan, changes nothing
-trayhawk-cli setup --dir "%USERPROFILE%\.claude" --yes    # applies it
-trayhawk-cli status --dir "%USERPROFILE%\.claude"         # on, off or partial
-```
-
-**Undo.** Pick the same account again in the tray menu (it shows a check mark while it is on), or run:
-
-```
-trayhawk-cli undo --dir "%USERPROFILE%\.claude" --yes
-```
-
-When `settings.json` has not changed since, the exact old bytes come back. When you edited it in the meantime, only
-TrayHawk's entries are removed, your old status line returns and your edits stay. Backups are kept; delete them when you
-like. Setting it up by hand and all the details are in [docs/limits.md](docs/limits.md).
+| | |
+| --- | --- |
+| Click the tray icon | show the window, click again to hide it |
+| Close the window (X or Alt+F4) | hide it, TrayHawk keeps running in the tray |
+| Right-click the tray icon | Show, Settings, Enable limits and alerts, Open config folder, **Quit** |
+| Right-click an account header | Open Claude Code, Open folder, Settings |
+| Ctrl+F, then F3 or Shift+F3 | search, next and previous match, Esc closes it |
+| Up, Down, PgUp, PgDn, Home, End | scroll the timeline |
+| F5 | reload |
+| Ctrl+, or the gear | Settings |
+| `trayhawk.exe --tray` | start with only the tray icon |
 
 ## Settings
 
-None are needed. "Settings" in the tray menu (or the gear on the right of the TrayHawk title, or Ctrl+, in the
-window) opens the settings window:
+None are needed. The settings window renames accounts, puts them in your own order (drag them), marks API key accounts with
+a monthly budget, and sets the language, appearance, notifications, the tray icon and the week details. Every change is
+saved at once into `%APPDATA%\TrayHawk\config.json`. Every field is described in [docs/config.md](docs/config.md).
 
-- **Account folders**: create a new account with "Add account..." (see [Multiple accounts](#multiple-accounts)), or add
-  an existing folder by pasting its path (Enter or Add) or with Browse; rename it, mark it Subscription or
-  API (with a monthly budget in USD), turn its started and finished balloons on or off (Watch), open Claude Code with
-  it, enable or undo its limits and alerts (the same consent as in the tray menu, see above), or remove it (×).
-  Removing hides the folder from TrayHawk (`"hidden": true`); adding the same path again shows it again.
-  Drag the grip (three lines) on the left of an account to set your own order, or select an account and press Alt+Up
-  or Alt+Down; Esc cancels a drag. The first move switches to your own order, and "Reset to automatic" returns to the
-  order by last activity (it also removes the `order` values you wrote by hand).
-- **Language**: automatic (your Windows language), English or Slovak.
-- **Appearance**: follow Windows, light or dark.
-- **Notifications**: waiting, started and finished balloons.
-- **Start with Windows**: a shortcut `TrayHawk.lnk` to `trayhawk.exe --tray` in your Startup folder, removed again
-  when you untick it. TrayHawk never uses the registry for this.
+<img alt="The settings window while the account API key is dragged to a new place" src="docs/screenshot-settings.png" width="560">
 
-Every change is saved at once into `%APPDATA%\TrayHawk\config.json` (or the file given with `--config`) and the main
-window follows within a second. Only the changed setting changes: other fields, unknown fields and their order stay
-(the file is written again in a uniform format), the previous file is kept as `config.json.bak`, the new one is
-written to a temporary file and renamed over the old one, and a file that is not valid settings is never overwritten (the window shows the error instead). Every field, including
-those the window does not show, is described in [docs/config.md](docs/config.md).
+## Several accounts
 
-<picture>
-  <img alt="The TrayHawk settings window with demo data while an account is being dragged to a new place" src="docs/screenshot-settings.png" width="520">
-</picture>
+Claude Code keeps its settings, sessions and login in one folder, and the environment variable
+[`CLAUDE_CONFIG_DIR`](https://code.claude.com/docs/en/env-vars) sends it to another one. TrayHawk makes that a click:
 
-## Multiple accounts
+1. **Add account...** in Settings asks for a short name, creates `%USERPROFILE%\.claude-<name>` and opens a terminal with
+   Claude Code for that folder.
+2. Type `/login` there once. The login stays in that folder. TrayHawk never sees your password or token.
+3. **Open Claude Code** on the account, in Settings or in the right-click menu on its header, starts Claude Code with it
+   next time.
 
-Claude Code keeps its settings, sessions and login in one configuration folder. To run several accounts side by side, the
-Claude Code documentation points to the `CLAUDE_CONFIG_DIR` environment variable, which sends Claude Code to another
-folder ([the variable in the documentation](https://code.claude.com/docs/en/env-vars)). TrayHawk makes that a click.
-
-- **One folder per account.** Each account lives in its own folder, for example `C:\Users\alice\.claude` for the
-  first one and `C:\Users\alice\.claude-work` for the second. TrayHawk lists every such folder.
-- **Add account...** in Settings asks for a short name (letters, digits and hyphens, 1 to 30). It creates
-  `%USERPROFILE%\.claude-<name>` if it does not exist, adds the account to `config.json` and opens a terminal with Claude
-  Code for that folder.
-- **Sign in once.** In that Claude Code, type `/login` and sign in with the other account. The login stays in that
-  folder, so you do not have to log out and in again to switch. Until the first session, the account shows "No sessions
-  yet".
-- **Open with one click.** "Open Claude Code" on an account in Settings, or in the right-click menu on an account header
-  in the window, starts a terminal with `CLAUDE_CONFIG_DIR` set to that account's folder (the default `.claude` runs
-  without it).
-- **TrayHawk never sees your password or token.** It only starts Claude Code; you sign in inside Claude Code. It does
-  not open `.credentials.json`.
-
-TrayHawk uses Windows Terminal (`wt.exe`) if it is installed, otherwise PowerShell, and looks for `claude` in your PATH.
-If it is not found, TrayHawk shows a short hint and starts nothing; install Claude Code
-([setup](https://code.claude.com/docs/en/setup)), restart TrayHawk and try again. Names and paths are checked before
-anything is created. The folder reaches the terminal only as an environment variable or an escaped literal, never as
-command text. If anything fails, nothing is written to `config.json`.
+TrayHawk uses Windows Terminal if it is installed, otherwise PowerShell, and needs `claude` in your PATH.
 
 ## Performance
 
-TrayHawk is meant to sit in the tray all day. Measured on version 0.2.0, the release build that is in the zip (Intel
-Core i7-10700F, Windows 11, `--demo` data, two runs, each 60 seconds after 15 seconds of settling):
-
-| | hidden in the tray | window visible |
-| --- | --- | --- |
-| Private memory | 7.1 to 7.2 MB | 7.2 to 7.3 MB |
-| CPU, share of one core | 0.08 to 0.26 % | 0.70 to 0.81 % |
-
-One round of reading accounts, sessions and the open timeline takes about 0.5 ms, once per second (measured with
-`--benchmark` on a made-up home folder with 24 sessions). `trayhawk.exe` is 1.50 MB (1,501,696 bytes) and
-`trayhawk-cli.exe` 0.57 MB.
-These are numbers for a light setup, not a promise. [docs/performance.md](docs/performance.md) shows how they were
-measured and how to check them on your machine, including `trayhawk.exe --benchmark`.
-
-## How it compares
-
-By technology, using only what each project says in its own README (checked 8 December 2026); the Claude Code row comes from its
-documentation. TrayHawk's memory is
-measured above; the memory of the others was not measured and is not claimed.
-
-| Technology | Examples | What their READMEs say |
-| --- | --- | --- |
-| Native Win32 (TrayHawk) | this project | Windows 10 and 11, no runtime, tray and window, all accounts and sessions with a step-by-step timeline |
-| Native Windows, other | [SessionDeck](https://github.com/DigitalImmersiveBox/SessionDeck), [Claude-Code-Monitor](https://github.com/Helveg/Claude-Code-Monitor), [Claude-Code-Usage-Monitor](https://github.com/CodeZeno/Claude-Code-Usage-Monitor) (CodeZeno) | tray, dashboard or taskbar widget with session states and 5-hour and 7-day limits; SessionDeck reads `%UserProfile%\.claude`; CodeZeno: a taskbar widget for usage limits and reset times, also for Codex and Cursor, available through winget |
-| Tauri | [opcode](https://github.com/winfunc/opcode), [claude-sessions](https://github.com/Nicsilver/claude-sessions) | opcode: session management, agents and a cost dashboard; claude-sessions: Working and Needs you states in a tray badge |
-| Terminal | [Claude-Code-Usage-Monitor](https://github.com/Maciek-roboblog/Claude-Code-Usage-Monitor), [ccusage](https://github.com/ryoppippi/ccusage) | text interface and reports for usage and cost; Claude-Code-Usage-Monitor: limits, no tray, can read several config folders; ccusage: 5-hour blocks and a status line hook |
-| Built into Claude Code | `claude agents`, `/usage`, the status line, hooks | `claude agents` is an agent view in the terminal to monitor background sessions; limits reach the status line; TrayHawk builds on the status line and the hooks |
-| Web | [claudecodeui](https://github.com/siteboon/claudecodeui) | browser interface that finds sessions in `~/.claude` |
-
-If something here is out of date, please open an issue.
+Measured with the demo data on a busy PC: at most 7.5 MB of private memory, 0.2% of one core while hidden in the tray
+and 1.4% with the window visible. `trayhawk.exe` is 1.8 MB and `trayhawk-cli.exe` 0.7 MB. How it was measured, and how to
+check it on your PC, is in [docs/performance.md](docs/performance.md).
 
 ## Privacy
 
-No network, no telemetry, no update check. TrayHawk reads the transcripts under your Claude Code folders read-only and
-never reads `.credentials.json` or any token. Details of everything it reads and writes: [PRIVACY.md](PRIVACY.md).
+No network, no telemetry, no update check. TrayHawk reads the transcripts in your Claude Code folders and never opens
+`.credentials.json`. A link you click opens in your browser. Everything it reads and writes is listed in
+[PRIVACY.md](PRIVACY.md).
+
+## Uninstall
+
+1. If you turned on alerts and limits: right-click the tray icon, open **Enable limits and alerts** and pick each account with a check
+   mark to undo it. Do this first, because it needs `trayhawk-cli.exe`. Then restart the Claude Code sessions that are still open.
+2. If you ticked "Start with Windows": untick it in Settings. (It is the shortcut `TrayHawk.lnk` in the folder that `shell:startup` opens.)
+3. Right-click the tray icon and pick **Quit**.
+4. Delete the folder you unpacked, and these three:
+   - `%APPDATA%\TrayHawk` (your settings)
+   - `%LOCALAPPDATA%\TrayHawk` (limits, hook events, undo notes)
+   - `%TEMP%\TrayHawk` (images you opened, demo data)
+
+There is no installer and TrayHawk writes nothing to the registry. Two things stay on purpose: the backups
+`settings.json.trayhawk-backup-*` in your Claude Code folders, which you can delete, and the account folders
+`.claude-<name>`, which hold your Claude Code login and sessions.
 
 ## Limitations
 
-- Windows 10 (version 1703 or newer) and Windows 11, x64 build only.
-- Usage limits come only from interactive sessions through the status line (Pro, Max and Ultra plans), and only after the
-  first reply of a session.
-- Waiting states need the hooks turned on. Without them a session is only running or done.
-- `settings.json` points to `trayhawk-cli.exe` in the folder you run TrayHawk from. Keep that folder in place (not in
-  Downloads or Temp) after turning limits and alerts on; if you move it, turn them off and on again (the menu then shows
-  the account as "partly on").
-- When a path has a space and the drive has no 8.3 short names, the status line is written for the shell Claude Code uses
-  at that moment. If you install or remove Git for Windows after turning limits on, turn them off and on again.
+- Windows 10 (version 1703 or newer) and Windows 11, x64 only.
+- Limits come from the status line of interactive sessions on a subscription, after the first reply. Without TrayHawk
+  running, no history is recorded for the pace.
+- Without the hooks a session is only running or done.
+- `settings.json` points to `trayhawk-cli.exe` in the folder TrayHawk runs from. If you move that folder, the account shows as
+  "partly on": undo it and turn it on again.
 - The tray balloon is shown without an app identity, so on some systems it may not appear.
-- The exe is not code signed.
-- Prices are built in (checked 8 December 2026). A model released later shows its tokens without a price until a new TrayHawk version.
-
-## FAQ
-
-**Does it send anything out?** No. It has no network code. A link you click opens in your browser, which is the only
-thing that leaves it.
-
-**Does it read my token?** No. It never opens `.credentials.json`. It reads transcripts and the images they point to,
-`settings.json` when you turn limits and alerts on or off, and `.claude.json` only if you use an `{email}` template in
-the settings.
-
-**Does it slow down Claude Code?** The hook takes about 10 ms and the status line only passes along what Claude Code gives
-it. Neither waits for the window.
-
-**How do I remove it all?** Undo for each account (tray menu or `trayhawk-cli undo`), then delete the program folder,
-`%LOCALAPPDATA%\TrayHawk`, `%APPDATA%\TrayHawk` and `%TEMP%\TrayHawk`, and your startup shortcut if you made one.
-
-**More than one account?** Yes, that is the point. Every `.claude*` folder is found, you can add more with "Add account..."
-and put them in your own order. See [Multiple accounts](#multiple-accounts).
-
-**Slovak?** Yes. The window follows your Windows language, or set `language` in the settings.
+- Prices are built in (checked 25 December 2026). A model released later shows its tokens without a price until a new version.
 
 ## License
 
@@ -262,4 +195,6 @@ MIT, see [LICENSE](LICENSE). See also [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTIN
 
 Not affiliated with Anthropic. Claude and Claude Code are trademarks of Anthropic.
 
-Made by ARLing s. r. o.
+Made by [ARLing s. r. o.](https://arling.sk) Our other small tools for Windows:
+[dimlark](https://github.com/AndryRoby/dimlark) dims every external monitor from the tray, and
+[yieldwren](https://github.com/AndryRoby/yieldwren) keeps the PC quick while AI agents and builds run.

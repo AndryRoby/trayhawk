@@ -257,11 +257,67 @@ table! {
     LimitResets => ("resets {}", "reset {}"),
     LimitMeasured => ("measured {} ago", "meranie pred {}"),
     LimitMeasuredNow => ("measured just now", "meranie práve teraz"),
-    LimitsOff => ("Limits off. Turn them on in the tray menu: Enable limits and alerts", "Sledovanie využitia je vypnuté. Zapni ho v ponuke ikony: Zapnúť sledovanie využitia a upozornenia"),
+    LimitsOff => ("Limits off. Turn them on in the tray menu: Enable limits and alerts", "Využitie sa nesleduje. V ponuke ikony: Zapnúť sledovanie využitia"),
     LimitsWaiting => (
         "No limits reported yet (API key, or before the first reply)",
         "Údaje o využití zatiaľ neprišli (kľúč API, alebo pred prvou odpoveďou)"
     ),
+    // --- Pace and forecast of the limits (crate::pace) ---
+    PaceUnit => ("{} pp/h", "{} b/h"),
+    PaceDay => ("24 h {}", "24 h {}"),
+    PaceThreeHours => ("3 h {}", "3 h {}"),
+    PaceWeekAverage => ("week average {}", "priemer týždňa {}"),
+    PaceWindowAverage => ("window average {}", "priemer okna {}"),
+    PaceUnknown => ("pace not known yet", "tempo zatiaľ nevieme"),
+    PaceLabel => ("pace: {}", "tempo: {}"),
+    PaceLegend => ("pp/h = percentage points per hour", "b/h = percentuálne body za hodinu"),
+    AtPaceDay => ("at the pace of the last 24 h", "pri tempe posledných 24 h"),
+    AtPaceThreeHours => ("at the pace of the last 3 h", "pri tempe posledných 3 h"),
+    AtPaceWeekAverage => ("at this week's average pace", "pri priemernom tempe tohto týždňa"),
+    AtPaceWindowAverage => ("at the window's average pace", "pri priemernom tempe okna"),
+    ForecastReaches => ("reaches 100% on {}, {} before reset", "dosiahne 100 % v {}, {} pred resetom"),
+    ForecastLasts => ("lasts until reset (~{})", "vydrží do resetu (~{})"),
+    ForecastIdle => ("nothing used since the last readings", "od posledných čítaní sa nemíňa"),
+    ForecastSpent => ("limit used up", "limit je minutý"),
+    ForecastAfterReset => ("reset passed, waiting for a new reading", "reset prebehol, čaká sa na nové čítanie"),
+    ForecastLabel => ("forecast: {}", "odhad: {}"),
+    BudgetToReset => ("budget to reset: {} to use exactly 100%", "rozpočet do resetu: {}, aby sa minulo presne 100 %"),
+    ModelWeek => ("week {} {}", "týždeň {} {}"),
+    LimitResetIn => ("(in {})", "(o {})"),
+    TipOver85 => ("over 85%", "nad 85 %"),
+    TipSpentUntil => ("used up until {}", "minutý do {}"),
+    TipReaches => ("100% {}", "strop {}"),
+    TipReset => ("reset {}", "reset {}"),
+    TipLasts => ("lasts to {} (~{})", "vydrží do {} (~{})"),
+    TipIdle => ("not used, reset {}", "nemíňa sa, reset {}"),
+    TipRead => ("read {} ago", "čítané pred {}"),
+    TipAfterReset => ("after reset, waiting for a new reading", "po resete, čaká na nové čítanie"),
+    TipNoData => ("no data", "bez údajov"),
+    MenuRefreshLimits => ("Refresh limits now", "Obnoviť využitie teraz"),
+    RefreshFailed => ("Refreshing the limits failed: {}", "Obnovenie využitia zlyhalo: {}"),
+    MenuRefreshRunning => ("Refreshing limits…", "Obnovujem využitie…"),
+    LimitRefreshing => ("refreshing…", "obnovujem…"),
+    RefreshNotFound => ("{} was not found (give a full path or a program in PATH)", "{} sa nenašiel (zadaj celú cestu alebo program v PATH)"),
+    RefreshScript => ("{} is not a program; only a .exe or .com file runs without a shell", "{} nie je program; bez shellu sa spustí len súbor .exe alebo .com"),
+    RefreshNetwork => ("{} is on a network path; only a program on this PC runs", "{} je na sieťovej ceste; spustí sa len program na tomto PC"),
+    RefreshBadText => ("invalid character in the command", "neplatný znak v príkaze"),
+    RefreshSpawn => ("the command could not be started: {}", "príkaz sa nepodarilo spustiť: {}"),
+    RefreshNoJob => ("the command was not started: Windows did not give a job object to end it with", "príkaz sa nespustil: Windows nedal objekt úlohy, ktorým by sa dal ukončiť"),
+    RefreshTimedOut => ("the command took too long and was stopped", "príkaz trval priveľa a bol zastavený"),
+    RefreshExit => ("the command ended with exit code {}", "príkaz skončil s kódom {}"),
+    SetUsage => ("Usage limits", "Využitie predplatného"),
+    SetUsageHint => (
+        "Compact: one forecast sentence under the week. Full: also the pace, the budget to the reset and model weeks.",
+        "Stručne: jedna veta odhadu pod týždňom. Podrobne: aj tempo, rozpočet do resetu a týždne modelov."
+    ),
+    SetTrayIcon => ("Tray icon", "Ikona v lište"),
+    SetTrayLogo => ("TrayHawk logo", "Logo TrayHawk"),
+    SetTrayUsage => ("Week in %", "Týždeň v %"),
+    SetUsageAccount => ("Number shows", "Číslo ukazuje"),
+    SetUsageHighest => ("Highest week", "Najvyšší týždeň"),
+    SetDetail => ("Week details", "Podrobnosti týždňa"),
+    SetDetailCompact => ("Compact", "Stručne"),
+    SetDetailFull => ("Full", "Podrobne"),
     ApiBilling => ("API billing", "platí sa z kreditu"),
     ApiEquivalent => ("API-equivalent: {} this month", "ekvivalent API: {} tento mesiac"),
     BudgetPerMonth => ("budget {} USD per month", "rozpočet {} USD na mesiac"),
@@ -424,8 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn header_words_as_before() {
-        // the account headers read word for word as before TrayHawk (Slovak) and in plain English
+    fn header_words() {
         let sk = |k: Key| t(Lang::Sk, k);
         assert_eq!((sk(Key::LimitWeek), sk(Key::LimitFiveHours), sk(Key::LimitResets), sk(Key::LimitAfterReset)), ("týždeň", "5 h", "reset {}", "po resete"));
         assert_eq!((sk(Key::LimitMeasured), sk(Key::LimitMeasuredNow)), ("meranie pred {}", "meranie práve teraz"));

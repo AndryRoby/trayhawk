@@ -945,7 +945,9 @@ mod tests {
     }
 
     fn set_mtime(p: &Path, unix: i64) {
-        let f = std::fs::File::options().write(true).open(p).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES and FILE_FLAG_BACKUP_SEMANTICS: works for a folder too
+        let f = std::fs::File::options().access_mode(0x100).custom_flags(0x0200_0000).open(p).unwrap();
         f.set_modified(UNIX_EPOCH + Duration::from_secs(unix as u64)).unwrap();
     }
 
@@ -974,6 +976,10 @@ mod tests {
         set_mtime(&main, recent);
         set_mtime(&agent, recent);
         set_mtime(&old, unix_from_iso("2026-10-01T12:00:00Z").unwrap());
+        // the folders too: the test must not depend on the day it runs
+        set_mtime(&project.join("s1").join("subagents"), recent);
+        set_mtime(&project.join("s1"), recent);
+        set_mtime(&project, recent);
         let dirs = vec![account.clone()];
         let mut sc = CostScanner::default();
         assert!(sc.scan(&dirs, t));

@@ -9,6 +9,64 @@ All notable changes to this project are listed here. The format follows
 - Code signing of the executables.
 - A cache for the cost scan.
 
+## [0.3.1] - 2026-12-25
+
+Version 0.3.0 was never released on its own; its changes are part of this version. Coming from 0.2.0, your
+`config.json`, your order of accounts and the limits and alerts you turned on stay as they are.
+
+### Added
+
+- Usage pace and forecast under the week of a subscription account: "reaches 100% on ..., ... before reset" or "lasts until
+  reset (~...%)" at the pace of the last 24 hours (without it the week average, then the 3-hour pace), in bold and in the
+  colour of the limit. "pace not known yet" with too few readings.
+- `limits_detail`: `compact` (default, that one sentence) or `full` (also the pace over 24 hours, 3 hours and the week, the
+  budget per hour that uses exactly 100% by the reset, and the weeks of single models).
+- `tray_icon`: `logo` (default) or `usage`, the week's percent of one account as the tray icon: green, orange (85% or more,
+  or runs out before the reset), red (95% or more, or used up) or grey (no reading, after the reset, or older than 2
+  hours). `tray_usage_account` picks the account; without it the highest week.
+- The tray tooltip lists the subscription accounts with their percent, pace and forecast when any of them is known, as many
+  whole lines as fit in 127 characters.
+- `limits_refresh_command`: "Refresh limits now" in the tray menu runs your own program (an array of arguments, no shell, no
+  window, at most 60 seconds, one at a time, in a job object that ends everything it started), then reads the limits CSV
+  again. Only a `.exe` or `.com` file on this PC runs.
+- History of readings: every row of the limits CSV, and the window's own record of the status line readings in
+  `%LOCALAPPDATA%\TrayHawk\limits\history-<fingerprint>.csv` (at most 8 days).
+- Model weeks from the limits CSV: the window value `seven_day:<model>`, also through the `windows` mapping.
+- Settings window: a Usage limits part with the tray icon, whose week it shows and the week details.
+- Prices of Claude Opus 5.6 and Claude Sonnet 5.6. The whole price table was checked again on 25 December 2026.
+- `TRAYHAWK_THEN_SECONDS`, 1 to 600: another time limit for your own status line command (without it 10 seconds).
+- An Uninstall section in the README, step by step.
+
+### Changed
+
+- Closing the window (X or Alt+F4) hides it and TrayHawk stays in the tray, so the waiting alerts and the history for the
+  forecast go on. Before, it quit without a word. Quit is in the right-click menu of the tray icon.
+- `trayhawk.exe` with an option it does not know says so and ends. Before, a mistyped `--demo` opened the window with your
+  real sessions. `trayhawk-cli setup`, `undo` and `status` refuse unknown options too.
+- The number and bar of a subscription week turn orange from 85% or when the week runs out before the reset, and red from
+  95% or when it is used up (before: orange from 75%, red from 90%). The "5 h" line under the week turns orange from 85%
+  and red from 95% (before: 75% and 90%). API key budgets keep orange from 75% and red from 90%.
+- A reading older than 2 hours is grey: number, bar and forecast (before: the text under the bar turned faint after 6 hours
+  and the number kept its colour).
+- The week line says how long until the reset: "week · resets Wed 9 Dec 23:00 (in 1 d 7 h)".
+- The C runtime is linked into both exes, so they do not need `VCRUNTIME140.dll` (the Visual C++ Redistributable).
+  `trayhawk.exe` is now 1.82 MB (1,816,576 bytes, in 0.2.0 1,501,696) and `trayhawk-cli.exe` 0.67 MB (671,744 bytes, in 0.2.0
+  572,416).
+- The `--demo` data has a week of readings, so it shows a pace and a forecast.
+- The README is shorter and shows more. The details moved to [docs/limits.md](https://github.com/AndryRoby/trayhawk/blob/main/docs/limits.md).
+
+### Fixed
+
+- A setting that could not be saved says so where you are on the page. The message was only under the title, out of view
+  when the settings were scrolled down.
+- The Slovak hint for limits that are off fits into the column.
+- `--benchmark` prints decimal MB and kB, as the documents say.
+- In a narrow window an image in the timeline is scaled down as a whole instead of being cut off on the right.
+- Without any account folder the left column says so.
+- PRIVACY.md and the README said that limits can be appended to a CSV file. TrayHawk only reads that file. PRIVACY.md also
+  names the Windows accent colour, which is read from the registry.
+- The performance numbers were measured again on the exe that is in the zip.
+
 ## [0.2.0] - 2026-12-08
 
 Version 0.1.1 was never released on its own; its changes are part of this version.
@@ -91,5 +149,6 @@ First public release.
 - English and Slovak, light and dark, per-monitor DPI.
 - Masking of secret-looking strings. No network access.
 
+[0.3.1]: https://github.com/AndryRoby/trayhawk/releases/tag/v0.3.1
 [0.2.0]: https://github.com/AndryRoby/trayhawk/releases/tag/v0.2.0
 [0.1.0]: https://github.com/AndryRoby/trayhawk/releases/tag/v0.1.0

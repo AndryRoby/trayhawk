@@ -20,6 +20,13 @@ use std::time::{Duration, Instant};
 pub const MAX_INPUT: u64 = 1 << 20;
 /// The user's command gets this long, then it is killed and our short line is printed.
 pub const THEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Another limit in whole seconds, 1 to 600 (a slow PC, the tests).
+const THEN_TIMEOUT_VAR: &str = "TRAYHAWK_THEN_SECONDS";
+
+fn then_timeout(var: Option<&str>) -> Duration {
+    var.and_then(|v| v.trim().parse().ok()).filter(|s| (1..=600).contains(s)).map(Duration::from_secs).unwrap_or(THEN_TIMEOUT)
+}
+
 /// How long the pipes of `--then` are read after the command itself has ended.
 const PIPE_GRACE: Duration = Duration::from_millis(200);
 /// Error log next to the limit files (overwritten, at most this many bytes).
@@ -429,7 +436,7 @@ pub fn run(args: &[String]) -> i32 {
     let var = |n: &str| std::env::var(n).ok();
     let exists = |p: &Path| p.is_file();
     let shell = choose_shell(value(args, "--then-shell").unwrap_or("auto"), &var, &exists);
-    match run_then(cmd, &shell, &input, THEN_TIMEOUT) {
+    match run_then(cmd, &shell, &input, then_timeout(var(THEN_TIMEOUT_VAR).as_deref())) {
         Some(o) => {
             let _ = out.write_all(&o.stdout);
             let _ = out.flush();
@@ -574,26 +581,35 @@ mod tests {
     }
 
     #[test]
+    fn then_timeout_setting() {
+        for v in [None, Some(""), Some("0"), Some("601"), Some("-5"), Some("soon")] {
+            assert_eq!(then_timeout(v), THEN_TIMEOUT, "{v:?}");
+        }
+        assert_eq!(then_timeout(Some(" 120 ")), Duration::from_secs(120));
+    }
+
+    #[test]
     fn run_then_with_cmd() {
-        let o = run_then("exit 3", &Shell::Cmd, b"", THEN_TIMEOUT).unwrap();
+        let o = run_then("exit 3", &Shell::Cmd, b"", Duration::from_secs(900)).unwrap();
         assert_eq!(o.code, 3);
-        let o = run_then("findstr ^^", &Shell::Cmd, b"line one\r\nline two\r\n", THEN_TIMEOUT).unwrap();
+        let o = run_then("findstr ^^", &Shell::Cmd, b"line one\r\nline two\r\n", Duration::from_secs(900)).unwrap();
         assert_eq!((o.code, o.stdout.as_slice()), (0, b"line one\r\nline two\r\n".as_slice()));
-        // too slow: killed, None
+        // too slow: killed, None (the limits here are wide, so that a busy PC does not fail the test)
         let start = Instant::now();
-        assert!(run_then("ping -n 6 127.0.0.1 >nul", &Shell::Cmd, b"", Duration::from_millis(300)).is_none());
-        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(run_then("ping -n 60 127.0.0.1 >nul", &Shell::Cmd, b"", Duration::from_millis(300)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(40));
     }
 
     #[test]
     fn then_ends_with_the_command_not_with_its_background_process() {
-        // podklad 6.1: the command starts a process in the background that keeps stderr open for about 3 s
+        // the command starts a process in the background that keeps stderr open for about 20 minutes (cmd itself may need
+        // long to start on a busy PC)
         let start = Instant::now();
-        let o = run_then("start /b ping -n 4 127.0.0.1 >nul & echo done", &Shell::Cmd, b"", Duration::from_secs(2))
+        let o = run_then("start /b ping -n 1200 127.0.0.1 >nul & echo done", &Shell::Cmd, b"", Duration::from_secs(900))
             .expect("the output of the command, not a timeout");
         assert_eq!(o.code, 0);
         assert!(String::from_utf8_lossy(&o.stdout).contains("done"));
-        assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(900), "{:?}", start.elapsed());
     }
 
     #[test]

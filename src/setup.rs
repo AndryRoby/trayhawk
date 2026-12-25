@@ -1342,7 +1342,13 @@ fn out(s: &str) {
     let _ = o.flush();
 }
 
-fn dir_arg(args: &[String], usage: &str) -> Option<PathBuf> {
+/// The account folder. None (and the usage on stderr) when it is missing or an option is not one of `known`: a mistyped
+/// --yes must not look like a dry run that was asked for.
+fn dir_arg(args: &[String], usage: &str, known: &[(&str, bool)]) -> Option<PathBuf> {
+    if let Some(problem) = crate::cli::bad_option(args, known) {
+        eprint(&format!("{problem}\n{usage}"));
+        return None;
+    }
     let d = statusline::value(args, "--dir").filter(|d| !d.trim().is_empty()).map(PathBuf::from);
     if d.is_none() {
         eprint(usage);
@@ -1357,7 +1363,8 @@ pub fn cli_path() -> Option<PathBuf> {
 
 /// `trayhawk-cli setup --dir <folder> [--shell bash|powershell] [--yes]`
 pub fn run_setup(args: &[String]) -> i32 {
-    let Some(dir) = dir_arg(args, "usage: trayhawk-cli setup --dir <folder> [--shell bash|powershell] [--yes]") else { return 1 };
+    let known = [("--dir", true), ("--shell", true), ("--yes", false)];
+    let Some(dir) = dir_arg(args, "usage: trayhawk-cli setup --dir <folder> [--shell bash|powershell] [--yes]", &known) else { return 1 };
     let shell = match statusline::value(args, "--shell") {
         Some(s) => match ShellKind::parse(s) {
             Some(k) => k,
@@ -1413,7 +1420,7 @@ pub fn run_setup(args: &[String]) -> i32 {
 
 /// `trayhawk-cli undo --dir <folder> [--yes]`
 pub fn run_undo(args: &[String]) -> i32 {
-    let Some(dir) = dir_arg(args, "usage: trayhawk-cli undo --dir <folder> [--yes]") else { return 1 };
+    let Some(dir) = dir_arg(args, "usage: trayhawk-cli undo --dir <folder> [--yes]", &[("--dir", true), ("--yes", false)]) else { return 1 };
     let Some(data) = crate::limits::data_dir() else {
         eprint(&SetupError::NoDataFolder.to_string());
         return 1;
@@ -1444,7 +1451,7 @@ pub fn run_undo(args: &[String]) -> i32 {
 
 /// `trayhawk-cli status --dir <folder>`
 pub fn run_status(args: &[String]) -> i32 {
-    let Some(dir) = dir_arg(args, "usage: trayhawk-cli status --dir <folder>") else { return 1 };
+    let Some(dir) = dir_arg(args, "usage: trayhawk-cli status --dir <folder>", &[("--dir", true)]) else { return 1 };
     let data = crate::limits::data_dir().unwrap_or_default();
     match status(&dir, &data) {
         SetupStatus::On => out("on"),

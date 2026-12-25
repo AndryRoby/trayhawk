@@ -27,6 +27,12 @@ impl Work {
         c.args(args).env("TRAYHAWK_DATA_DIR", &self.data).env("USERPROFILE", self.base.join("home")).env_remove("CLAUDE_CONFIG_DIR");
         c.stdin(Stdio::null()).output().unwrap()
     }
+    /// A shell that runs the status line command: it writes only under the test folder (PowerShell keeps a list of
+    /// modules), and the user's command inside gets ten minutes, so a busy PC does not fail the test.
+    fn isolate(&self, c: &mut Command) {
+        c.current_dir(&self.base).env("TRAYHAWK_DATA_DIR", &self.data).env_remove("CLAUDE_CONFIG_DIR");
+        c.env("PSModuleAnalysisCachePath", self.base.join("modules")).env("TRAYHAWK_THEN_SECONDS", "600");
+    }
 }
 
 impl Drop for Work {
@@ -101,7 +107,8 @@ fn real_shell_round_trip() {
         Some(bash) => {
             let cmd = trayhawk::setup::status_line_command(cli, &w.dir, trayhawk::setup::ShellKind::Bash, Some(original));
             let mut c = Command::new(bash);
-            c.arg("-c").arg(&cmd).env("TRAYHAWK_DATA_DIR", &w.data).env_remove("CLAUDE_CONFIG_DIR");
+            c.arg("-c").arg(&cmd);
+            w.isolate(&mut c);
             let o = run_shell(c, FULL);
             assert!(String::from_utf8_lossy(&o.stdout).contains("original-ok"), "{cmd}\n{}", text(&o));
             assert_eq!(o.status.code(), Some(0));
@@ -117,7 +124,8 @@ fn real_shell_round_trip() {
     let tricky = "Write-Output 'original-ok' \"quoted\"";
     let cmd = trayhawk::setup::status_line_command(cli, &w.dir, trayhawk::setup::ShellKind::PowerShell, Some(tricky));
     let mut c = Command::new(ps);
-    c.args(["-NoProfile", "-NonInteractive", "-Command", &cmd]).env("TRAYHAWK_DATA_DIR", &w.data).env_remove("CLAUDE_CONFIG_DIR");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", &cmd]);
+    w.isolate(&mut c);
     let o = run_shell(c, FULL);
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("original-ok") && out.contains("quoted"), "{cmd}\n{}", text(&o));
@@ -167,7 +175,7 @@ fn both_shells(w: &Work, cli: &Path, dir: &Path) {
         }
         for (name, mut c) in runs {
             let _ = std::fs::remove_dir_all(w.data.join("limits"));
-            c.env("TRAYHAWK_DATA_DIR", &w.data).env_remove("CLAUDE_CONFIG_DIR");
+            w.isolate(&mut c);
             let o = run_shell(c, FULL);
             assert!(String::from_utf8_lossy(&o.stdout).contains("original-ok"), "{name}, written for {written_for:?}: {cmd}\n{}", text(&o));
             assert_eq!(o.status.code(), Some(0), "{name}: {cmd}");

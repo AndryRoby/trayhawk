@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// 7 December 2026 19:00:00 UTC, the time of the phase 1 snapshots.
+/// 7 December 2026 19:00:00 UTC, the fixed time of the snapshots.
 pub const DEMO_NOW: i64 = 1796670000;
 /// Frames of `--demo-frame K` (0 to MAX_FRAME).
 pub const MAX_FRAME: u32 = 15;
@@ -356,11 +356,28 @@ fn limits_doc(dir: &Path, now: i64, five: (f64, i64), seven: (f64, i64), sid: &s
         ("config_dir", s(&dir.to_string_lossy())),
         ("written_at", n(now - 60)),
         ("session_id", s(sid)),
-        ("model_id", s("claude-opus-5-5")),
+        ("model_id", s("claude-opus-5-6")),
         ("model_name", s("Opus")),
         ("five_hour", window(five)),
         ("seven_day", window(seven)),
     ])
+}
+
+/// The own history of a demo account's week (the file format of crate::history): a reading every 2 hours from an hour
+/// into the week up to 2 hours before `base`, rising evenly to the share 24 hours before `base` and from there at
+/// `day_pace` points per hour towards `now_percent` (the status line reading at `base` adds the last sample).
+fn history_doc(base: i64, resets_at: i64, now_percent: f64, day_pace: f64) -> String {
+    let start = resets_at - 7 * 86400;
+    let day_start = base - 86400;
+    let day_ago = now_percent - day_pace * 24.0;
+    let mut out = format!("{}\n", crate::history::HEADER);
+    let mut t = start + 3600;
+    while t <= base - 2 * 3600 {
+        let p = if t <= day_start { day_ago * (t - start) as f64 / (day_start - start) as f64 } else { now_percent - day_pace * (base - t) as f64 / 3600.0 };
+        out += &format!("{t},{},{:.1},{resets_at}\n", crate::limits::WindowKey::SevenDay.name(), p);
+        t += 2 * 3600;
+    }
+    out
 }
 
 /// Deletes old demo folders: only <temp>\TrayHawk\demo-<digits> older than a day.
@@ -401,7 +418,7 @@ pub fn prepare(temp: &Path, pid: u32, now: i64, frame: Option<u32>) -> io::Resul
     // work: S1 runs (agents, workflow, image), S2 to S4 are done
     let wdir = project_dir(&work, &WEB_APP);
     let id1 = session_id(1);
-    let mut tr = Tr::new(&id1, WEB_APP.cwd, "claude-opus-5-5", "s1", Usage::Normal);
+    let mut tr = Tr::new(&id1, WEB_APP.cwd, "claude-opus-5-6", "s1", Usage::Normal);
     let steps = BASE_STEPS + k;
     tr.prompt(running_step_time(base, 0) - 10, TITLE_RUNNING);
     for i in 0..steps {
@@ -421,7 +438,7 @@ pub fn prepare(temp: &Path, pid: u32, now: i64, frame: Option<u32>) -> io::Resul
     let a1 = session_folder.join("subagents").join("agent-a1.jsonl");
     write_file(&a1, &agent.bytes(), t5 + 18)?;
     write_file(&a1.with_extension("meta.json"), br#"{"agentType":"Explore","description":"Find where the theme is stored"}"#, t5 + 18)?;
-    let mut wf = Tr::new(&id1, WEB_APP.cwd, "claude-sonnet-5-5", "w1", Usage::Normal);
+    let mut wf = Tr::new(&id1, WEB_APP.cwd, "claude-sonnet-5-6", "w1", Usage::Normal);
     let t12 = running_step_time(base, 12);
     wf.prompt(t12 + 1, "Check the contrast of the dark colors");
     for j in 0..5 {
@@ -431,14 +448,14 @@ pub fn prepare(temp: &Path, pid: u32, now: i64, frame: Option<u32>) -> io::Resul
     write_file(&w1, &wf.bytes(), t12 + 16)?;
     write_file(&w1.with_extension("meta.json"), br#"{"agentType":"general-purpose","description":"Check the dark mode contrast"}"#, t12 + 16)?;
     let adir = project_dir(&work, &API_SERVER);
-    finished(&wdir, 2, "claude-opus-5-5", Usage::Normal, &WEB_APP, "Fix the flaky login test on CI", base - 40 * 60, 9)?;
-    finished(&adir, 3, "claude-opus-5-5", Usage::Normal, &API_SERVER, "Speed up the image upload with streaming", base - 26 * 3600, 12)?;
-    finished(&adir, 4, "claude-sonnet-5-5", Usage::Normal, &API_SERVER, "Write the release notes for version 2.4", base - 50 * 3600, 6)?;
+    finished(&wdir, 2, "claude-opus-5-6", Usage::Normal, &WEB_APP, "Fix the flaky login test on CI", base - 40 * 60, 9)?;
+    finished(&adir, 3, "claude-opus-5-6", Usage::Normal, &API_SERVER, "Speed up the image upload with streaming", base - 26 * 3600, 12)?;
+    finished(&adir, 4, "claude-sonnet-5-6", Usage::Normal, &API_SERVER, "Write the release notes for version 2.4", base - 50 * 3600, 6)?;
 
     // personal: S5 waits for approval of a move (from frame 6), S6 is done
     let pdir = project_dir(&personal, &PHOTOS);
     let id5 = session_id(5);
-    let mut tr = Tr::new(&id5, PHOTOS.cwd, "claude-sonnet-5-5", "s5", Usage::Normal);
+    let mut tr = Tr::new(&id5, PHOTOS.cwd, "claude-sonnet-5-6", "s5", Usage::Normal);
     let t = base - 30;
     tr.prompt(t - 300, TITLE_WAITING);
     tr.tool(t - 280, "Read", obj(&[("file_path", s("C:\\work\\photo-library\\layout.md"))]), "# Layout");
@@ -448,7 +465,7 @@ pub fn prepare(temp: &Path, pid: u32, now: i64, frame: Option<u32>) -> io::Resul
     tr.text(t - 60, "The plan is ready. Moving the 2019 photos first.");
     tr.call(t, "Bash", obj(&[("command", s("mv originals/2019/* library/2019/")), ("description", s("Move the 2019 photos"))]));
     write_file(&pdir.join(format!("{id5}.jsonl")), &tr.bytes(), t)?;
-    finished(&pdir, 6, "claude-sonnet-5-5", Usage::Normal, &PHOTOS, "Plan a week of meals from the pantry list", base - 11 * 3600, 7)?;
+    finished(&pdir, 6, "claude-sonnet-5-6", Usage::Normal, &PHOTOS, "Plan a week of meals from the pantry list", base - 11 * 3600, 7)?;
     let mut events = vec![(base - 600, "SessionStart"), (base - 300, "UserPromptSubmit")];
     // the interactive demo and plain snapshots wait at once; the GIF frames start waiting at frame 6
     if frame.is_none() || k >= WAIT_FRAME as usize {
@@ -466,12 +483,15 @@ pub fn prepare(temp: &Path, pid: u32, now: i64, frame: Option<u32>) -> io::Resul
     finished(&sdir, 7, "claude-sonnet-5", Usage::Big, &SUPPORT, "Summarize the support tickets into a weekly report", base - 5 * 3600, 45)?;
     finished(&sdir, 8, "claude-sonnet-5", Usage::Big, &SUPPORT, "Translate the onboarding emails to German", base - 45, 11)?;
 
-    // usage limits from the status line
-    for (dir, five, seven, sid) in
-        [(&work, (23.5, 2 * 3600 + 600), (41.2, 3 * 86400 + 4 * 3600), &id1), (&personal, (71.0, 3900), (88.0, 86400 + 6 * 3600), &id5)]
+    // usage limits from the status line, and a week of earlier readings in the own history (crate::history), so the
+    // header shows a pace and a forecast: work lasts until the reset, personal reaches 100 % before it (orange)
+    for (dir, five, seven, day_pace, sid) in
+        [(&work, (23.5, 2 * 3600 + 600), (41.2, 3 * 86400 + 4 * 3600), 0.45, &id1), (&personal, (71.0, 3900), (88.0, 86400 + 6 * 3600), 0.75, &id5)]
     {
         let doc = json::write_pretty(&limits_doc(dir, base, five, seven, sid), "  ", 0, "\n");
         write_file(&data.join("limits").join(format!("{}.json", fingerprint(dir))), doc.as_bytes(), base - 60)?;
+        let history = history_doc(base, base + seven.1, seven.0, day_pace);
+        write_file(&crate::history::history_path(&data, &fingerprint(dir)), history.as_bytes(), base - 2 * 3600)?;
     }
 
     let account =
@@ -532,7 +552,7 @@ pub fn start_ticker(env: &DemoEnv) -> std::thread::JoinHandle<()> {
             }
             let t = crate::data::now();
             // new tags each round keep the tool ids and request ids unique
-            let mut tr = Tr::new(&session_id(1), WEB_APP.cwd, "claude-opus-5-5", &format!("t{round}"), Usage::Normal);
+            let mut tr = Tr::new(&session_id(1), WEB_APP.cwd, "claude-opus-5-6", &format!("t{round}"), Usage::Normal);
             generic(&mut tr, t, i, &WEB_APP);
             let ok = std::fs::OpenOptions::new().append(true).open(&path).and_then(|mut f| f.write_all(&tr.bytes()));
             if ok.is_err() {
@@ -658,8 +678,23 @@ mod tests {
         assert!(t.rows.iter().any(|r| r.step.icon == icons::WORKFLOW));
         assert!(t.rows.iter().any(|r| r.step.image.is_some()));
         assert!(t.rows.iter().any(|r| r.agent.is_some()));
-        // limits for the two subscription accounts
-        assert_eq!(std::fs::read_dir(env.data.join("limits")).unwrap().count(), 2);
+        // limits for the two subscription accounts, and a week of history for each: work lasts, personal runs out early
+        let names: Vec<String> = std::fs::read_dir(env.data.join("limits")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.iter().filter(|n| n.ends_with(".json")).count(), 2, "{names:?}");
+        assert_eq!(names.iter().filter(|n| n.starts_with("history-") && n.ends_with(".csv")).count(), 2, "{names:?}");
+        use crate::limits::WindowKey;
+        use crate::pace::Outlook;
+        for (a, lasts) in [(&acc[0], true), (&acc[1], false)] {
+            let text = std::fs::read_to_string(crate::history::history_path(&env.data, &fingerprint(&a.dir))).unwrap();
+            let h = crate::history::parse_history(&text);
+            let w = crate::pace::window_pace(&WindowKey::SevenDay, h.samples(&WindowKey::SevenDay), env.now).unwrap();
+            assert!(w.per_24h.is_some() && w.per_3h.is_some() && w.window_average.is_some(), "{w:?}");
+            match w.outlook {
+                Outlook::Lasts { at_reset } if lasts => assert!(at_reset < 85.0, "{at_reset}"),
+                Outlook::Reaches { before_reset, .. } if !lasts => assert!(before_reset > 3600, "{before_reset}"),
+                o => panic!("{}: {o:?}", a.name),
+            }
+        }
     }
 
     #[test]

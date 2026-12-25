@@ -3,14 +3,16 @@
 // usage: trayhawk [--config <config.json>]
 //        trayhawk --tray        after Windows start: no window, only the tray icon (click shows, next click hides)
 //        trayhawk --snapshot <file.bmp> [--width 1500] [--height 950] [--dark | --light] [--lang en|sk] [--session <part of title>] [--row <part of step text>]
-//                            [--snapshot-scrollbar rest|hover|drag] [--snapshot-scroll <0..100>] [--snapshot-search <text>] [--win10-fonts]
+//                            [--snapshot-scrollbar rest|hover|drag] [--snapshot-scroll <0..100>] [--snapshot-search <text>] [--win10-fonts] [--snapshot-scale <1..3>]
 //        trayhawk --demo     made-up accounts and sessions for screenshots (README, GIF); nothing real is read
 //                            (with --snapshot also --demo-frame <0..15>: one deterministic frame of the GIF)
 //        trayhawk --benchmark
 //        trayhawk --write-icon <file.ico>
+//        trayhawk --snapshot-tray-icons <folder>   (the usage tray icons in every colour and size, tray-icons.bmp)
 //        trayhawk statusline [--then "<command>"] [--then-shell auto|cmd|bash|powershell]
 //                             status line command for Claude Code: keeps the usage limits for the window (docs/limits.md)
 //        trayhawk --version | --help
+// An option it does not know ends it with a message and code 1: a mistyped --demo must not open the real sessions.
 // From PowerShell and in Claude Code settings use trayhawk-cli.exe (src/cli_main.rs): it waits and keeps the exit code.
 // Settings come from --config, otherwise from %APPDATA%\TrayHawk\config.json (docs/config.md); only the settings window
 // writes them (crate::config_write).
@@ -31,6 +33,10 @@ fn main() {
     if let Some(code) = trayhawk::cli::dispatch(args.get(1..).unwrap_or_default(), trayhawk::cli::Exe::Gui) {
         std::process::exit(code);
     }
+    if let Some(problem) = trayhawk::cli::bad_option(args.get(1..).unwrap_or_default(), trayhawk::cli::WINDOW_OPTIONS) {
+        trayhawk::cli::refuse(&problem);
+        std::process::exit(1);
+    }
     if let Some(output) = value(&args, "--write-icon") {
         ffi::attach_parent_console();
         let written = if statusline::inside_claude_folder(std::path::Path::new(&output)) {
@@ -42,6 +48,39 @@ fn main() {
             Ok(()) => println!("Icon {output}"),
             Err(e) => {
                 eprintln!("Cannot write the icon: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(folder) = value(&args, "--snapshot-tray-icons") {
+        // hidden test switch: the usage icons in every colour and size, enlarged without smoothing (tray-icons.bmp), and
+        // the same in the stand-in font for a Windows without Bahnschrift (tray-icons-fallback.bmp)
+        ffi::attach_parent_console();
+        let dir = PathBuf::from(&folder);
+        let out = dir.join("tray-icons.bmp");
+        let written = if statusline::inside_claude_folder(&dir) {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "TrayHawk never writes into a .claude* folder"))
+        } else {
+            let (px, w, h) = trayhawk::tray_icon::sheet(4);
+            let (fpx, fw, fh) = trayhawk::tray_icon::sheet_in(4, trayhawk::tray_icon::FACE_FALLBACK);
+            std::fs::create_dir_all(&dir)
+                .and_then(|_| draw::save_bmp(&out, &px, w, h))
+                .and_then(|_| draw::save_bmp(&dir.join("tray-icons-fallback.bmp"), &fpx, fw, fh))
+                .and_then(|_| {
+                    // the README picture: one large icon of each colour on a dark and on a light taskbar
+                    use trayhawk::pace::IconColor::{Gray, Green, Orange, Red};
+                    for (name, under) in [("tray-row-dark.bmp", 0x1C_1C1C), ("tray-row-light.bmp", 0xF3_F3F3)] {
+                        let (px, w, h) = trayhawk::tray_icon::row(96, 32, &[(41.0, Green), (88.0, Orange), (97.0, Red), (63.0, Gray)], under);
+                        draw::save_bmp(&dir.join(name), &px, w, h)?;
+                    }
+                    Ok(())
+                })
+        };
+        match written {
+            Ok(()) => println!("Tray icons {}", out.display()),
+            Err(e) => {
+                eprintln!("Cannot write the tray icons: {e}");
                 std::process::exit(1);
             }
         }
@@ -80,7 +119,7 @@ fn main() {
                 "costs: first round {:?} ({} transcripts, {:.1} MB read, {} usage lines), next round {:?}, round listing every project {:?}",
                 first,
                 stats.files,
-                stats.bytes_read as f64 / 1048576.0,
+                stats.bytes_read as f64 / 1e6,
                 stats.records,
                 next,
                 full
@@ -159,7 +198,7 @@ fn main() {
                 images.len(),
                 total,
                 total / images.len() as u32,
-                bytes / 1024
+                bytes / 1000
             );
         } else {
             println!("thumbnails: no image in the last 15 sessions");
@@ -211,6 +250,8 @@ fn main() {
         snapshot,
         width: value(&args, "--width").and_then(|v| v.parse().ok()).unwrap_or(1240),
         height: value(&args, "--height").and_then(|v| v.parse().ok()).unwrap_or(820),
+        // hidden: only with --snapshot (drawn at 1 to 3 times the size, whatever the scale of the screen)
+        snapshot_scale: if test { value(&args, "--snapshot-scale").and_then(|v| v.parse().ok()) } else { None },
         dark: if args.iter().any(|a| a == "--dark") {
             Some(true)
         } else if args.iter().any(|a| a == "--light") {
@@ -261,6 +302,10 @@ fn main() {
         add_account: if test { value(&args, "--snapshot-add-account") } else { None },
         // hidden: only with --snapshot (the menu on the first account header, open)
         header_menu: test && args.iter().any(|a| a == "--snapshot-header-menu"),
+        // hidden: only with --snapshot (the tray menu open, the tray tip text next to the picture)
+        tray_menu: test && args.iter().any(|a| a == "--snapshot-tray-menu"),
+        // hidden: only with --snapshot (the window while "Refresh limits now" runs; nothing is started)
+        refreshing: test && args.iter().any(|a| a == "--snapshot-refreshing"),
     };
     if !test && demo_env.is_none() {
         // copies of opened images older than a week are deleted from %TEMP%\TrayHawk\images

@@ -1,0 +1,24 @@
+{
+  "language": "sk",
+  "theme": "dark",
+  "default_name": "{folder}",
+  "default_limits_key": "{name}",
+  "title_pattern": "Open the brief {file}",
+  "my_own_note": { "kept": [1, 2.50, null], "why": "a field TrayHawk does not know" },
+  "extra_dirs": ["C:\\claude\\extra"],
+  "accounts": [
+    { "path": "C:\\claude\\work", "name": "Work", "kind": "subscription", "order": 20, "auto_order": 5 },
+    { "path": "C:\\claude\\billing", "name": "API", "kind": "api", "monthly_budget_usd": 12.5, "order": 10, "colour": "green" },
+    { "path": "C:\\claude\\personal", "name": "{email} (personal)", "limits_key": "personal", "order": 30, "watch": false, "auto_select": false },
+    { "path": "C:\\claude\\old", "hidden": true }
+  ],
+  "account_order": "manual",
+  "limits_csv": {
+    "path": "C:\\claude\\limits.csv",
+    "columns": { "time": "t", "account": "acct", "window": "win", "percent": "pct", "resets_at": "rst" },
+    "windows": { "week": "seven_day", "5h": "five_hour" }
+  },
+  "notifications": { "waiting": true, "started": false, "finished": false },
+  "show_costs": true,
+  "show_account_cost": false
+}

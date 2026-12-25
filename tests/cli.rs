@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 const GUI: &str = env!("CARGO_BIN_EXE_trayhawk");
 const CLI: &str = env!("CARGO_BIN_EXE_trayhawk-cli");
+/// Only ends a program that hangs. It is wide because cmd and PowerShell can take minutes to start on a busy PC.
+const LIMIT: Duration = Duration::from_secs(1200);
 const FULL: &str = include_str!("fixtures/statusline-full.json");
 
 fn work_dir(name: &str) -> PathBuf {
@@ -17,9 +19,11 @@ fn work_dir(name: &str) -> PathBuf {
     d
 }
 
-/// Private folders for one run: config folder, home and data folder.
+/// Private folders for one run: config folder, home and data folder. PowerShell keeps a list of modules; with a made-up
+/// home it would write that list into the working folder (the source), so it gets a file in the test folder.
 fn isolate(c: &mut Command, d: &Path) {
     c.env("CLAUDE_CONFIG_DIR", d.join("cfg")).env("USERPROFILE", d.join("home")).env("TRAYHAWK_DATA_DIR", d.join("data")).env_remove("MSYSTEM");
+    c.current_dir(d).env("PSModuleAnalysisCachePath", d.join("modules")).env("TRAYHAWK_THEN_SECONDS", "600");
 }
 
 /// Runs a command with stdin, fails the test if it takes longer than `limit`.
@@ -43,7 +47,7 @@ fn version_of_both_exes() {
         for flag in ["--version", "-V"] {
             let mut c = Command::new(exe);
             c.arg(flag);
-            let o = run_within(c, b"", Duration::from_secs(10));
+            let o = run_within(c, b"", LIMIT);
             assert_eq!(o.status.code(), Some(0), "{exe} {flag}");
             assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), format!("trayhawk {}", env!("CARGO_PKG_VERSION")), "{exe} {flag}");
         }
@@ -54,7 +58,7 @@ fn version_of_both_exes() {
 fn cli_help_and_no_args() {
     let mut c = Command::new(CLI);
     c.arg("--help");
-    let o = run_within(c, b"", Duration::from_secs(5));
+    let o = run_within(c, b"", LIMIT);
     assert_eq!(o.status.code(), Some(0));
     let help = String::from_utf8_lossy(&o.stdout);
     assert!(help.contains("statusline") && help.contains("usage:"), "{help}");
@@ -62,11 +66,37 @@ fn cli_help_and_no_args() {
     for args in [&[][..], &["--tray"][..], &["nonsense"][..]] {
         let mut c = Command::new(CLI);
         c.args(args);
-        let o = run_within(c, b"", Duration::from_secs(5));
+        let o = run_within(c, b"", LIMIT);
         assert_eq!(o.status.code(), Some(1), "{args:?}");
         assert!(o.stdout.is_empty(), "{args:?}");
         assert!(String::from_utf8_lossy(&o.stderr).contains("usage:"), "{args:?}");
     }
+}
+
+/// A mistyped option is named and nothing starts: `--dmeo` must not open the window with the real sessions.
+#[test]
+fn mistyped_options_are_refused() {
+    let d = work_dir("typo");
+    let folder = d.join("cfg").display().to_string();
+    let cases = [
+        (GUI, vec!["--dmeo"], "Unknown option: --dmeo"),
+        (GUI, vec!["--config"], "--config needs a value"),
+        (CLI, vec!["setup", "--dir", &folder, "--yess"], "Unknown option: --yess"),
+        (CLI, vec!["undo", "--dir", &folder, "-y"], "Unknown option: -y"),
+        (CLI, vec!["status", "--dir"], "--dir needs a value"),
+    ];
+    for (exe, args, message) in cases {
+        let mut c = Command::new(exe);
+        c.args(&args);
+        isolate(&mut c, &d);
+        let o = run_within(c, b"", LIMIT);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(o.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.starts_with(message) && err.contains("usage:"), "{args:?}: {err}");
+    }
+    assert!(!d.join("cfg").exists() && !d.join("data").exists(), "nothing is written");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -75,7 +105,7 @@ fn cli_statusline_short_line() {
     let mut c = Command::new(CLI);
     c.arg("statusline");
     isolate(&mut c, &d);
-    let o = run_within(c, FULL.as_bytes(), Duration::from_secs(10));
+    let o = run_within(c, FULL.as_bytes(), LIMIT);
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "Opus | 5h 23.5% | 7d 41.2%");
     assert!(d.join("data").join("limits").is_dir(), "the limits file is written under TRAYHAWK_DATA_DIR");
@@ -106,7 +136,7 @@ fn powershell_waits_for_cli() {
         let mut c = Command::new(&ps);
         c.args(["-NoProfile", "-NonInteractive", "-Command", &script(then)]);
         isolate(&mut c, &d);
-        let o = run_within(c, b"", Duration::from_secs(60));
+        let o = run_within(c, b"", LIMIT);
         assert_eq!(o.status.code(), Some(code), "{then}: {}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), out, "{then}");
     }

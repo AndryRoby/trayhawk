@@ -12,7 +12,7 @@ pub enum Exe {
     Console,
 }
 
-/// "trayhawk 0.2.0"
+/// "trayhawk 0.3.1"
 pub fn version_line() -> String {
     format!("trayhawk {}", env!("CARGO_PKG_VERSION"))
 }
@@ -34,6 +34,66 @@ pub const HELP: &str = concat!(
     "A demo with made-up accounts and sessions (reads nothing of yours): trayhawk.exe --demo\n",
     "Docs: https://github.com/AndryRoby/trayhawk\n"
 );
+
+/// Every option of the window (trayhawk.exe) and whether a value follows it; the ones not in HELP are test switches, see
+/// src/main.rs.
+pub const WINDOW_OPTIONS: &[(&str, bool)] = &[
+    ("--tray", false),
+    ("--config", true),
+    ("--demo", false),
+    ("--benchmark", false),
+    ("--dark", false),
+    ("--light", false),
+    ("--lang", true),
+    ("--width", true),
+    ("--height", true),
+    ("--session", true),
+    ("--row", true),
+    ("--write-icon", true),
+    ("--test-instance", false),
+    ("--win10-fonts", false),
+    ("--demo-frame", true),
+    ("--snapshot", true),
+    ("--snapshot-scale", true),
+    ("--snapshot-scrollbar", true),
+    ("--snapshot-scroll", true),
+    ("--snapshot-search", true),
+    ("--snapshot-settings", false),
+    ("--snapshot-settings-hover", false),
+    ("--snapshot-settings-drag", true),
+    ("--snapshot-add-account", true),
+    ("--snapshot-header-menu", false),
+    ("--snapshot-tray-menu", false),
+    ("--snapshot-refreshing", false),
+    ("--snapshot-tray-icons", true),
+];
+
+/// What is wrong with `args`: an option that is not in `known`, or one whose value is missing. None = all known.
+pub fn bad_option(args: &[String], known: &[(&str, bool)]) -> Option<String> {
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        match known.iter().find(|(name, _)| name == a) {
+            None => return Some(format!("Unknown option: {a}")),
+            Some((_, true)) if args.get(i + 1).is_none() => return Some(format!("{a} needs a value")),
+            Some((_, takes_value)) => i += 1 + *takes_value as usize,
+        }
+    }
+    None
+}
+
+/// trayhawk.exe with a wrong option: the reason and the help on the command line it was started from, or in a message
+/// box when there is none (a shortcut).
+pub fn refuse(problem: &str) {
+    if !ffi::stdout_missing() || ffi::attach_parent_console() {
+        print(&format!("{problem}\n\n{HELP}"), true);
+    } else {
+        let (text, caption) = (ffi::ws(&format!("{problem}\n\n{WINDOW_USAGE}")), ffi::ws("TrayHawk"));
+        unsafe { ffi::MessageBoxW(0, text.as_ptr(), caption.as_ptr(), ffi::MB_ICONERROR | ffi::MB_SETFOREGROUND) };
+    }
+}
+
+/// The options of the window, for the message box.
+const WINDOW_USAGE: &str = "trayhawk.exe [--tray] [--config <config.json>]\ntrayhawk.exe --demo";
 
 /// A windowed exe started from a command line has no stdout: attach to the parent console first.
 fn console_for(exe: Exe) {
@@ -102,6 +162,26 @@ mod tests {
         assert_eq!(version_line(), format!("trayhawk {}", env!("CARGO_PKG_VERSION")));
         assert!(HELP.starts_with(&format!("TrayHawk {}: ", env!("CARGO_PKG_VERSION"))));
         assert!(HELP.contains("statusline") && HELP.contains("--version"));
+    }
+
+    #[test]
+    fn unknown_options_are_named() {
+        let bad = |a: &[&str]| bad_option(&args(a), WINDOW_OPTIONS);
+        assert_eq!(bad(&[]), None);
+        assert_eq!(bad(&["--tray"]), None);
+        assert_eq!(bad(&["--demo", "--lang", "en", "--config", "--odd name.json"]), None, "a value may look like anything");
+        assert_eq!(bad(&["--dmeo"]).as_deref(), Some("Unknown option: --dmeo"));
+        assert_eq!(bad(&["--demo", "en"]).as_deref(), Some("Unknown option: en"));
+        assert_eq!(bad(&["--tray", "--config"]).as_deref(), Some("--config needs a value"));
+        // the list is complete: every switch main.rs reads is in it, and nothing else
+        let main = include_str!("main.rs");
+        let code: String = main.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        let mut read: Vec<&str> = code.split('"').filter(|s| s.starts_with("--") && !s.contains(' ')).collect();
+        read.sort();
+        read.dedup();
+        let mut listed: Vec<&str> = WINDOW_OPTIONS.iter().map(|(n, _)| *n).collect();
+        listed.sort();
+        assert_eq!(read, listed);
     }
 
     #[test]

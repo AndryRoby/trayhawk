@@ -5,7 +5,7 @@
 // copied to config.json.bak first, the new text goes to a temporary file that is flushed and renamed over config.json,
 // then read back; when it does not give the expected settings, the original bytes are put back.
 use crate::accounts::normalize_dir;
-use crate::config::{self, AccountKind, LangSetting, ThemeSetting};
+use crate::config::{self, AccountKind, LangSetting, LimitsDetail, ThemeSetting, TrayIcon};
 use crate::json::{self, J};
 use std::path::{Path, PathBuf};
 
@@ -35,6 +35,13 @@ pub enum ConfigEdit {
     /// Only in the manual order (read from the file as it is now): the account at the path gets `order` 10 more than the
     /// largest `order` in the file, so it lands last. In the automatic order nothing changes.
     AppendOrder(PathBuf),
+    /// "tray_icon": "logo" or "usage".
+    TrayIcon(TrayIcon),
+    /// "tray_usage_account": the limits key or name of an account; None (or an empty text) removes the key, so the
+    /// icon follows the account with the highest week.
+    TrayUsageAccount(Option<String>),
+    /// "limits_detail": "compact" or "full".
+    LimitsDetail(LimitsDetail),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +141,25 @@ pub fn edit_text(text: &str, edit: &ConfigEdit) -> Result<String, WriteError> {
                 ThemeSetting::Auto => "auto",
                 ThemeSetting::Light => "light",
                 ThemeSetting::Dark => "dark",
+            }),
+        ),
+        ConfigEdit::TrayIcon(i) => set(
+            obj,
+            "tray_icon",
+            str_value(match i {
+                TrayIcon::Logo => "logo",
+                TrayIcon::Usage => "usage",
+            }),
+        ),
+        ConfigEdit::TrayUsageAccount(a) => {
+            set(obj, "tray_usage_account", a.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str_value).unwrap_or(J::Null))
+        }
+        ConfigEdit::LimitsDetail(d) => set(
+            obj,
+            "limits_detail",
+            str_value(match d {
+                LimitsDetail::Compact => "compact",
+                LimitsDetail::Full => "full",
             }),
         ),
         ConfigEdit::Notification(k, on) => {
@@ -549,6 +575,33 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), outside);
         apply_all_if(&p, &outside, &[ConfigEdit::Theme(ThemeSetting::Light)]).unwrap();
         assert_eq!(config::load(&p).0.theme, ThemeSetting::Light);
+    }
+
+    #[test]
+    fn tray_icon_usage_account_and_limits_detail() {
+        let d = dir("tray");
+        let p = d.join("config.json");
+        std::fs::write(&p, "{\r\n  \"limits_refresh_command\": [\"node\", \"x.mjs\"],\r\n  \"theme\": \"dark\"\r\n}\r\n").unwrap();
+        let read = current_bytes(&p);
+        let edits = [ConfigEdit::TrayIcon(TrayIcon::Usage), ConfigEdit::TrayUsageAccount(Some(" work ".into())), ConfigEdit::LimitsDetail(LimitsDetail::Full)];
+        apply_all_if(&p, &read, &edits).unwrap();
+        let c = config::load(&p).0;
+        assert_eq!((c.tray_icon, c.tray_usage_account.as_deref(), c.limits_detail), (TrayIcon::Usage, Some("work"), LimitsDetail::Full));
+        assert_eq!(c.limits_refresh_command, Some(vec!["node".to_string(), "x.mjs".into()]), "other keys stay");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("\r\n  \"tray_icon\": \"usage\""), "{text}");
+        // back: logo, the highest week (the key goes), compact
+        let read = current_bytes(&p);
+        let back = [ConfigEdit::TrayIcon(TrayIcon::Logo), ConfigEdit::TrayUsageAccount(None), ConfigEdit::LimitsDetail(LimitsDetail::Compact)];
+        apply_all_if(&p, &read, &back).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("tray_usage_account"), "{text}");
+        let c = config::load(&p).0;
+        assert_eq!((c.tray_icon, c.tray_usage_account, c.limits_detail), (TrayIcon::Logo, None, LimitsDetail::Compact));
+        assert_eq!(edit_text(&text, &ConfigEdit::TrayUsageAccount(Some("  ".into()))).unwrap(), text, "an empty name is no name");
+        // a stale copy writes nothing
+        assert_eq!(apply_all_if(&p, &read, &[ConfigEdit::TrayIcon(TrayIcon::Usage)]), Err(WriteError::Changed));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

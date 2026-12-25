@@ -28,6 +28,52 @@ impl LimitWindow {
     }
 }
 
+/// Which limit window: the five-hour session, the seven-day week, or the seven-day week of one model
+/// ("seven_day:<model>" in the CSV and its `windows` mapping, for example "seven_day:Fable").
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum WindowKey {
+    SevenDay,
+    FiveHour,
+    Model(String),
+}
+
+/// Longest model name of a model window.
+const MODEL_NAME_MAX: usize = 40;
+
+impl WindowKey {
+    /// "five_hour", "seven_day" or "seven_day:<model>" (letters, digits, space, dot, hyphen or underscore, 1 to 40).
+    pub fn parse(s: &str) -> Option<WindowKey> {
+        match s.trim() {
+            "five_hour" => Some(WindowKey::FiveHour),
+            "seven_day" => Some(WindowKey::SevenDay),
+            s => {
+                let name = s.strip_prefix("seven_day:")?.trim();
+                let ok = !name.is_empty()
+                    && name.chars().count() <= MODEL_NAME_MAX
+                    && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'));
+                ok.then(|| WindowKey::Model(name.to_string()))
+            }
+        }
+    }
+
+    /// The name as written in a CSV file ("five_hour", "seven_day", "seven_day:Fable").
+    pub fn name(&self) -> String {
+        match self {
+            WindowKey::FiveHour => "five_hour".into(),
+            WindowKey::SevenDay => "seven_day".into(),
+            WindowKey::Model(m) => format!("seven_day:{m}"),
+        }
+    }
+
+    /// Length of the window in seconds: five hours, otherwise seven days. At its start the usage is 0 %.
+    pub fn length(&self) -> i64 {
+        match self {
+            WindowKey::FiveHour => 5 * 3600,
+            _ => 7 * 24 * 3600,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LimitSource {
     #[default]
@@ -44,22 +90,59 @@ pub struct Limits {
     /// The status line wrote a file for this account (written_at), even when it carried no limit window
     /// (API key, or before the first reply of a session).
     pub status_seen_at: Option<i64>,
+    /// Seven-day windows of single models by model name, sorted by name (only from the CSV: the status line of
+    /// Claude Code sends no model windows).
+    pub models: Vec<(String, LimitWindow)>,
 }
 
 impl Limits {
     /// No window at all.
     pub fn is_empty(&self) -> bool {
-        self.five_hour.is_none() && self.seven_day.is_none()
+        self.five_hour.is_none() && self.seven_day.is_none() && self.models.is_empty()
     }
 
-    /// Newest measurement time over both windows.
+    /// Newest measurement time over all windows.
     pub fn measured_at(&self) -> Option<i64> {
-        self.five_hour.iter().chain(self.seven_day.iter()).filter_map(|w| w.measured_at).max()
+        self.five_hour.iter().chain(self.seven_day.iter()).chain(self.models.iter().map(|(_, w)| w)).filter_map(|w| w.measured_at).max()
+    }
+
+    /// One window by its key.
+    pub fn window(&self, key: &WindowKey) -> Option<&LimitWindow> {
+        match key {
+            WindowKey::FiveHour => self.five_hour.as_ref(),
+            WindowKey::SevenDay => self.seven_day.as_ref(),
+            WindowKey::Model(m) => self.models.iter().find(|(n, _)| n == m).map(|(_, w)| w),
+        }
+    }
+
+    /// Every window with its key: the week, the five hours, then the models by name.
+    pub fn windows(&self) -> Vec<(WindowKey, &LimitWindow)> {
+        let mut out: Vec<(WindowKey, &LimitWindow)> = Vec::new();
+        if let Some(w) = &self.seven_day {
+            out.push((WindowKey::SevenDay, w));
+        }
+        if let Some(w) = &self.five_hour {
+            out.push((WindowKey::FiveHour, w));
+        }
+        out.extend(self.models.iter().map(|(n, w)| (WindowKey::Model(n.clone()), w)));
+        out
+    }
+
+    /// Sets one window (a model window is inserted in name order).
+    pub fn set_window(&mut self, key: &WindowKey, w: LimitWindow) {
+        match key {
+            WindowKey::FiveHour => self.five_hour = Some(w),
+            WindowKey::SevenDay => self.seven_day = Some(w),
+            WindowKey::Model(m) => match self.models.binary_search_by(|(n, _)| n.as_str().cmp(m)) {
+                Ok(i) => self.models[i].1 = w,
+                Err(i) => self.models.insert(i, (m.clone(), w)),
+            },
+        }
     }
 
     /// Takes every window of `other` that is newer than ours (a window without a time is older than one with a time).
     pub fn merge_newer(&mut self, other: &Limits) {
-        fn newer(a: &Option<LimitWindow>, b: &Option<LimitWindow>) -> bool {
+        fn newer(a: Option<&LimitWindow>, b: Option<&LimitWindow>) -> bool {
             match (a, b) {
                 (_, None) => false,
                 (None, Some(_)) => true,
@@ -67,13 +150,12 @@ impl Limits {
             }
         }
         let mut took = false;
-        if newer(&self.five_hour, &other.five_hour) {
-            self.five_hour = other.five_hour.clone();
-            took = true;
-        }
-        if newer(&self.seven_day, &other.seven_day) {
-            self.seven_day = other.seven_day.clone();
-            took = true;
+        for (key, w) in other.windows() {
+            if newer(self.window(&key), Some(w)) {
+                let w = w.clone();
+                self.set_window(&key, w);
+                took = true;
+            }
         }
         // the source follows the newest window
         if took && self.measured_at() == other.measured_at() {
@@ -124,6 +206,7 @@ pub fn limits_from_status_file(text: &str) -> Limits {
         seven_day: window_from_file(v.get("seven_day")).map(fill),
         source: LimitSource::StatusLine,
         status_seen_at: written.or(Some(0)),
+        models: Vec::new(),
     }
 }
 
@@ -194,6 +277,25 @@ pub fn read_csv(path: &Path) -> std::io::Result<String> {
 /// Bad rows and unknown windows are skipped.
 pub fn limits_from_csv(text: &str, map: &CsvConfig) -> HashMap<String, Limits> {
     let mut out: HashMap<String, Limits> = HashMap::new();
+    for r in csv_rows(text, map) {
+        let l = out.entry(r.account).or_insert_with(|| Limits { source: LimitSource::Csv, ..Default::default() });
+        l.set_window(&r.window, r.value);
+    }
+    out
+}
+
+/// One good row of a limits CSV: the account key (lower case), the window and its value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsvRow {
+    pub account: String,
+    pub window: WindowKey,
+    pub value: LimitWindow,
+}
+
+/// Every good row of a limits CSV in file order (the header is the first line, a BOM is allowed). Bad rows, rows of an
+/// unknown window and rows without an account or a percent are skipped.
+pub fn csv_rows(text: &str, map: &CsvConfig) -> Vec<CsvRow> {
+    let mut out = Vec::new();
     let mut header: Vec<String> = Vec::new();
     let c = &map.columns;
     for (i, line) in text.lines().enumerate() {
@@ -207,13 +309,8 @@ pub fn limits_from_csv(text: &str, map: &CsvConfig) -> HashMap<String, Limits> {
         let Some(account) = cell(&c.account).filter(|a| !a.is_empty()) else { continue };
         let Some(percent) = cell(&c.percent).and_then(|p| p.parse::<f64>().ok()).filter(|p| p.is_finite()) else { continue };
         let time = |v: Option<&str>| v.filter(|s| !s.is_empty()).and_then(|s| s.parse::<i64>().ok().or_else(|| unix_from_iso(s)));
-        let w = LimitWindow { percent, resets_at: time(cell(&c.resets_at)), measured_at: time(cell(&c.time)) };
-        let l = out.entry(account.to_lowercase()).or_insert_with(|| Limits { source: LimitSource::Csv, ..Default::default() });
-        if window == "five_hour" {
-            l.five_hour = Some(w);
-        } else {
-            l.seven_day = Some(w);
-        }
+        let value = LimitWindow { percent, resets_at: time(cell(&c.resets_at)), measured_at: time(cell(&c.time)) };
+        out.push(CsvRow { account: account.to_lowercase(), window, value });
     }
     out
 }
@@ -297,6 +394,40 @@ mod tests {
         assert_eq!(p.seven_day.as_ref().unwrap().resets_at, Some(1_795_400_000), "Unix seconds are accepted too");
         assert_eq!(p.seven_day.as_ref().unwrap().measured_at, Some(1_795_001_200));
         assert!(p.five_hour.is_none());
+    }
+
+    #[test]
+    fn csv_model_windows_and_merging() {
+        let mut map = CsvConfig::new(PathBuf::new());
+        map.windows = vec![("week".into(), "seven_day".into()), ("week-fable".into(), "seven_day:Fable".into())];
+        let t = "time,account,window,percent,resets_at\n\
+2026-11-18T09:00:00Z,main,week,58,2026-11-21T08:30:00Z\n\
+2026-11-18T09:00:00Z,main,week-fable,0,2026-11-21T08:30:00Z\n\
+2026-11-18T10:00:00Z,main,seven_day:Opus,12.5,\n\
+2026-11-18T11:00:00Z,main,week-fable,0.4,2026-11-21T08:30:00Z\n\
+2026-11-18T11:00:00Z,main,seven_day:,3,\n";
+        let l = &limits_from_csv(t, &map)["main"];
+        assert_eq!(
+            l.models.iter().map(|(n, w)| (n.as_str(), w.percent)).collect::<Vec<_>>(),
+            vec![("Fable", 0.4), ("Opus", 12.5)],
+            "sorted by name, the last row wins"
+        );
+        assert_eq!(l.window(&WindowKey::Model("Fable".into())).unwrap().measured_at, unix_from_iso("2026-11-18T11:00:00Z"));
+        assert_eq!(l.measured_at(), unix_from_iso("2026-11-18T11:00:00Z"), "a model window counts for the age");
+        assert!(!l.is_empty());
+        assert_eq!(csv_rows(t, &map).len(), 4, "every good row, in file order");
+        assert!(!Limits { models: vec![("Fable".into(), LimitWindow { percent: 0.0, resets_at: None, measured_at: None })], ..Default::default() }.is_empty());
+        // merging: the newer model window wins, a model only on one side is kept or taken
+        let mut a = Limits::default();
+        a.set_window(&WindowKey::Model("Fable".into()), LimitWindow { percent: 1.0, resets_at: None, measured_at: Some(500) });
+        a.set_window(&WindowKey::Model("Haiku".into()), LimitWindow { percent: 2.0, resets_at: None, measured_at: Some(10) });
+        let mut b = Limits { source: LimitSource::Csv, ..Default::default() };
+        b.set_window(&WindowKey::Model("Fable".into()), LimitWindow { percent: 9.0, resets_at: None, measured_at: Some(400) });
+        b.set_window(&WindowKey::Model("Opus".into()), LimitWindow { percent: 3.0, resets_at: None, measured_at: Some(600) });
+        a.merge_newer(&b);
+        assert_eq!(a.models.iter().map(|(n, w)| (n.as_str(), w.percent)).collect::<Vec<_>>(), vec![("Fable", 1.0), ("Haiku", 2.0), ("Opus", 3.0)]);
+        assert_eq!(a.source, LimitSource::Csv, "the newest window came from the CSV");
+        assert_eq!(a.windows().len(), 3);
     }
 
     #[test]
@@ -388,7 +519,13 @@ broken\n";
             main.id.clone(),
             StatusFile {
                 mtime: None,
-                limits: Limits { five_hour: window(20.0, 100), seven_day: window(40.0, 300), source: LimitSource::StatusLine, status_seen_at: Some(300) },
+                limits: Limits {
+                    five_hour: window(20.0, 100),
+                    seven_day: window(40.0, 300),
+                    source: LimitSource::StatusLine,
+                    status_seen_at: Some(300),
+                    models: Vec::new(),
+                },
                 config_dir: None,
             },
         );
@@ -406,7 +543,7 @@ broken\n";
         let mut csv = HashMap::new();
         csv.insert(
             "personal".to_string(),
-            Limits { five_hour: window(30.0, 200), seven_day: window(35.0, 250), source: LimitSource::Csv, status_seen_at: None },
+            Limits { five_hour: window(30.0, 200), seven_day: window(35.0, 250), source: LimitSource::Csv, status_seen_at: None, models: Vec::new() },
         );
         csv.insert("work".to_string(), Limits { seven_day: window(63.8, 10), source: LimitSource::Csv, ..Default::default() });
 

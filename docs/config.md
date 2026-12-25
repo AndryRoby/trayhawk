@@ -44,7 +44,11 @@ or point to a limits CSV file.
   "show_costs": true,
   "show_account_cost": true,
   "account_order": "auto",
-  "notifications": { "waiting": true, "started": true, "finished": true }
+  "notifications": { "waiting": true, "started": true, "finished": true },
+  "tray_icon": "logo",
+  "tray_usage_account": null,
+  "limits_detail": "compact",
+  "limits_refresh_command": null
 }
 ```
 
@@ -62,6 +66,10 @@ or point to a limits CSV file.
 | `show_account_cost` | `true` or `false` | `true` | `false` hides the line "API-equivalent: … this month" under a subscription account, so its header shows only the limits. Tokens and prices of sessions and the monthly sum of API accounts stay (they follow `show_costs`). |
 | `account_order` | `"auto"` or `"manual"` | `"auto"` | How the accounts are ordered, see [Order of accounts](#order-of-accounts). Dragging an account in the settings sets `"manual"`. |
 | `notifications` | object | all `true` | Tray balloons: `waiting` (a session waits for approval or for your reply; needs the hooks from [limits.md](limits.md)), `started` (a new session on a watched account), `finished` (a session on a watched account ended). A missing field is `true`. |
+| `tray_icon` | `"logo"` or `"usage"` | `"logo"` | `usage` draws the week's percent of one account as the tray icon, green, orange, red or grey by the forecast (see [Usage tray icon](limits.md#usage-tray-icon)). A change shows within a second. |
+| `tray_usage_account` | text or `null` | `null` | The account whose week the usage icon shows: its limits key or its name, any case. `null`, an empty text or a name no account has: the subscription account with the highest week. |
+| `limits_detail` | `"compact"` or `"full"` | `"compact"` | What the header of a subscription account says under the week line. `compact`: one forecast sentence. `full`: the forecast with the pace it uses, the pace (24 h, 3 h, week average), the budget to the reset and the model weeks of the limits CSV. |
+| `limits_refresh_command` | array of texts or `null` | `null` | Adds "Refresh limits now" to the tray menu, see [below](#limits_refresh_command). An empty array is the same as `null`. Not in the settings window. |
 
 ### One account (`accounts[]`)
 
@@ -131,6 +139,34 @@ the same sentence that names a task file. `title_pattern` turns that into the ti
 - The word after it (up to the first space, without quotes, brackets, commas and one final dot) is taken as a path. Its
   last component without the extension is the title, with anything that looks like a key or token hidden.
 - When the text is not found, the first 60 characters of the message are used.
+
+## `limits_refresh_command`
+
+TrayHawk has no network and never reads a token, so it cannot fetch the limits by itself. When you have your own
+program that reads them and writes your limits CSV ([limits.md](limits.md), option 2), TrayHawk can start it for you:
+
+```json
+"limits_refresh_command": ["C:\\Program Files\\nodejs\\node.exe", "C:\\tools\\read-limits.mjs", "--now"]
+```
+
+- The first item is the program, the others are its arguments, each one passed as it is (spaces, quotes and `&` or `|`
+  inside an argument stay part of it). Nothing runs through a shell.
+- The program is a `.exe` or `.com` file: a full path that exists, or a bare name found in a folder of your `PATH`
+  (`"node"` finds `node.exe`). Every other file is refused, also as a full path: a `.bat` or `.cmd` would run in
+  `cmd.exe`, and `.js`, `.ps1` and the like are not programs. A file name that ends in a dot or a space (`run.bat.`) is
+  refused too, because Windows would drop those characters and open `run.bat`. A relative path is refused as well. To
+  run a script, give its interpreter as the program and the script as an argument, as in the example above.
+- `%NAME%` is **not** expanded here (unlike the paths in this file), so a literal `%PATH%` reaches the program as it is;
+  write full paths.
+- "Refresh limits now" in the tray menu starts it without a window, in TrayHawk's working folder and environment. Only
+  one runs at a time (the item is grayed meanwhile, and the week line in the window says "refreshing…"). It runs in a
+  Windows job object: after 60 seconds it is ended together with everything it started. When Windows cannot give
+  that job object, or cannot put the program into it, the program does not run and the error says so.
+- A network path is refused, like a relative path: `\\server\share\…`, `//server/share/…`, any mix of the two slashes, and a
+  drive letter that is a mapped network drive.
+- Exit code 0: TrayHawk reads the limits CSV again at once. Anything else (not found, refused, exit code, time limit) shows
+  "Refreshing the limits failed: …" in a balloon and on top of the account list until the next refresh.
+- Not available in `--demo`, and not in the settings window.
 
 ## Examples
 

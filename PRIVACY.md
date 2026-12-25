@@ -19,7 +19,8 @@ It never talks to an Anthropic service and never reads a token: `.credentials.js
   `default_limits_key`); only the e-mail address is kept from it.
 - **`settings.json`** of an account folder only when you turn the limits and alerts on, undo them or ask for their
   status.
-- **The Windows light or dark app mode** from the registry, read-only.
+- **The Windows light or dark app mode and the accent colour** from the registry, read-only.
+- **Your limits CSV**, read-only, when you set `limits_csv`.
 - **`%APPDATA%\TrayHawk\config.json`**, your own settings file (see [docs/config.md](docs/config.md)).
 - **What Claude Code hands to the status line and the hooks** (the usage limits; the hook input, of which only the fields
   named below are kept).
@@ -27,17 +28,20 @@ It never talks to an Anthropic service and never reads a token: `.credentials.js
 ## What it writes
 
 - **`%LOCALAPPDATA%\TrayHawk\limits`**: one small file per account with the usage limits that the status line command
-  received, and the same values appended to a CSV file when you set that up (see [docs/limits.md](docs/limits.md)).
+  received (see [docs/limits.md](docs/limits.md)).
+  The window adds `history-<fingerprint>.csv` there: the time, window, percent and reset of each status line reading
+  (no session, prompt or path), at most 8 days back, for the pace and forecast.
 - **`%LOCALAPPDATA%\TrayHawk\events`**: one line per hook event with only the session id, the event name, the
   notification type, the time and, for an event from a sub-agent, its `agent_id` (a short identifier of the sub-agent).
-  No message, prompt, tool input or path is stored. Events TrayHawk does not use are not written. A file above 256 KB
+  No message, prompt, tool input or path is stored. Events TrayHawk does not use are not written. A file above 256 KiB
   is renamed to `.jsonl.1`, replacing an older one.
 - **`%LOCALAPPDATA%\TrayHawk\setup`**: a note of each change made to a `settings.json` so that Undo can reverse it.
 - **Error notes** in `%LOCALAPPDATA%\TrayHawk` (for example `hook-error.txt`) when the status line or a hook fails. A note can contain
   the path of a file, which may include your Windows user name. Notes stay on your PC.
 - **`%TEMP%\TrayHawk\images`**: when you click a thumbnail whose image exists only inside the transcript, a copy is saved
   here so that your image viewer can open it. Copies older than 7 days are deleted at the next start.
-- **`%TEMP%\TrayHawk\demo-<number>`**: the made-up data of `--demo`, removed later.
+- **`%TEMP%\TrayHawk\demo-<number>`**: the made-up data of `--demo`, removed when the demo ends (after a crash, by a
+  later start of the demo).
 - **`settings.json` and `settings.json.trayhawk-backup-<time>`** in an account folder, only after you agreed (tray menu
   or `trayhawk-cli setup --yes`) and only to add or remove TrayHawk's own entries. This is the only place where
   TrayHawk writes into a Claude Code folder.
@@ -66,7 +70,9 @@ The content of Claude's thinking is never shown. The timeline only shows that a 
 ## Starting other programs
 
 TrayHawk starts only what you ask for: a clicked link opens in your browser, a clicked thumbnail opens in your image
-viewer, and the status line runs the command you gave with `--then` or `--then-base64`, if any. "Add account..." and
+viewer, and the status line runs the command you gave with `--then` or `--then-base64`, if any. "Refresh limits now"
+in the tray menu runs the program of `limits_refresh_command` from your settings, only when you set it and click it
+(without a shell and a window, ended after 60 seconds). "Add account..." and
 "Open Claude Code" start a terminal (Windows Terminal, otherwise PowerShell) that runs `claude` with `CLAUDE_CONFIG_DIR`
 set to the account's folder. You sign in inside Claude Code; TrayHawk does not see your password or token and never
 opens `.credentials.json`.

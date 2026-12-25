@@ -19,6 +19,24 @@ pub enum Action {
     Show,
 }
 
+/// What the X of the window (or Alt+F4) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnClose {
+    /// The icon is in the tray: only the window goes away, alerts and the history of the limits go on. Quit is in the
+    /// menu of the icon.
+    Hide,
+    /// No icon (the taskbar has not accepted it): nothing could bring a hidden window back, so TrayHawk ends.
+    Quit,
+}
+
+pub fn on_close(icon_in_tray: bool) -> OnClose {
+    if icon_in_tray {
+        OnClose::Hide
+    } else {
+        OnClose::Quit
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct TrayToggle {
     deactivated_at: Option<u64>,
@@ -121,6 +139,16 @@ mod tests {
         // activated again and in front: hide
         p.activated();
         assert_eq!(p.click(5_100, true, false, true), Action::Hide);
+    }
+
+    #[test]
+    fn closing_hides_only_when_the_icon_can_bring_the_window_back() {
+        assert_eq!(on_close(true), OnClose::Hide);
+        assert_eq!(on_close(false), OnClose::Quit);
+        // the window hidden by the X: the next click on the icon shows it, even right after it lost activation
+        let mut p = TrayToggle::default();
+        p.deactivated(1_000);
+        assert_eq!(p.click(1_050, false, false, false), Action::Show);
     }
 
     #[test]

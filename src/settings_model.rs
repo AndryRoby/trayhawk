@@ -1,10 +1,11 @@
 // The settings window without Win32: what is on it, where (in pixels at a scale) and what a click hits.
 // One page: Accounts (a heading with Reset to automatic and Add account, a line about the order, one card per folder
 // in config.json with a drag handle on the left, then a path field with Add and Browse), then General (language,
-// appearance, notifications, start with Windows), then a footer. The window draws exactly these rectangles.
+// appearance, notifications, start with Windows), then Usage limits (tray icon, whose week it shows, header detail),
+// then a footer. The window draws exactly these rectangles; a page taller than the window scrolls.
 // Dragging the accounts: the pure parts (threshold, where a card lands, where the line goes, the new order, Alt+arrow
 // and scrolling at the edge) are here so the tests check them without a window.
-use crate::config::{AccountKind, LangSetting, ThemeSetting};
+use crate::config::{AccountKind, LangSetting, LimitsDetail, ThemeSetting, TrayIcon};
 use crate::draw::Rect;
 
 /// Logical width of the window content.
@@ -44,6 +45,12 @@ pub enum Ctl {
     Theme(ThemeSetting),
     Notify(usize),
     Startup,
+    /// What the tray icon shows ("tray_icon").
+    TrayIcon(TrayIcon),
+    /// Whose week the usage icon shows ("tray_usage_account"): 0 = the highest week, k = the k-th subscription account.
+    UsageAccount(usize),
+    /// How much the account header says ("limits_detail").
+    Detail(LimitsDetail),
     OpenConfig,
 }
 
@@ -64,6 +71,11 @@ impl Ctl {
     }
 }
 
+/// Height of the error row under the title.
+pub const ERROR_ROW_DP: f32 = 24.0;
+/// Height of the error bar over the top of a scrolled page.
+pub const ERROR_BAR_DP: f32 = 36.0;
+
 /// What is drawn without being clickable.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Label {
@@ -80,6 +92,12 @@ pub enum Label {
     RowTheme,
     RowNotify,
     RowStartup,
+    /// The usage section: its heading, its rows, and a line on compact and full under the last one.
+    SectionUsage,
+    UsageHint,
+    RowTrayIcon,
+    RowUsageAccount,
+    RowDetail,
     SavedNote,
     /// The error line (config.json invalid, save failed).
     Error,
@@ -139,8 +157,17 @@ pub fn layout(kinds: &[AccountKind], width: i32, scale: f32, error: bool, manual
 /// Height of the Add account panel (logical).
 pub const ADD_PANEL_DP: f32 = 176.0;
 
+/// Width of one choice in the usage rows (logical) and how many fit on one line of the "Icon shows" row.
+pub const USAGE_CHOICE_DP: f32 = 156.0;
+pub const USAGE_PER_LINE: usize = 3;
+
 /// Like layout; `adding`: the Add account panel is open under the line about the order, above the cards.
 pub fn layout_with(kinds: &[AccountKind], width: i32, scale: f32, error: bool, manual: bool, adding: bool) -> Layout {
+    layout_all(kinds, 0, width, scale, error, manual, adding)
+}
+
+/// Like layout_with; `usage_accounts`: how many subscription accounts the "Icon shows" row offers after "Highest week".
+pub fn layout_all(kinds: &[AccountKind], usage_accounts: usize, width: i32, scale: f32, error: bool, manual: bool, adding: bool) -> Layout {
     let p = |v: f32| (v * scale).round() as i32;
     let mut l = Layout { card_gap: p(CARD_STEP_DP - CARD_DP), ..Layout::default() };
     let (pad, inner) = (p(24.0), width - 2 * p(24.0));
@@ -149,7 +176,7 @@ pub fn layout_with(kinds: &[AccountKind], width: i32, scale: f32, error: bool, m
     y += p(36.0);
     if error {
         l.labels.push((r(pad, y, inner, p(20.0)), Label::Error));
-        y += p(24.0);
+        y += p(ERROR_ROW_DP);
     }
     // heading: Accounts on the left, the buttons on the right
     let (add_w, reset_w) = (p(140.0), p(200.0));
@@ -232,6 +259,30 @@ pub fn layout_with(kinds: &[AccountKind], width: i32, scale: f32, error: bool, m
     row(&mut l, y, Label::RowStartup);
     l.controls.push((r(cx, y, inner - p(188.0), p(32.0)), Ctl::Startup));
     y += p(48.0);
+    // usage limits: the tray icon, whose week the number shows (the highest, or one subscription account; three
+    // choices per line, more wrap) and how much the account header says
+    l.labels.push((r(pad, y, inner, p(24.0)), Label::SectionUsage));
+    y += p(30.0);
+    let (cw, cstep) = (p(USAGE_CHOICE_DP), p(USAGE_CHOICE_DP + 6.0));
+    row(&mut l, y, Label::RowTrayIcon);
+    for (k, s) in [TrayIcon::Logo, TrayIcon::Usage].into_iter().enumerate() {
+        l.controls.push((r(cx + k as i32 * cstep, y, cw, p(32.0)), Ctl::TrayIcon(s)));
+    }
+    y += p(40.0);
+    row(&mut l, y, Label::RowUsageAccount);
+    for k in 0..=usage_accounts {
+        let (line, col) = ((k / USAGE_PER_LINE) as i32, (k % USAGE_PER_LINE) as i32);
+        l.controls.push((r(cx + col * cstep, y + line * p(40.0), cw, p(32.0)), Ctl::UsageAccount(k)));
+    }
+    y += p(40.0) * (usage_accounts / USAGE_PER_LINE + 1) as i32;
+    row(&mut l, y, Label::RowDetail);
+    for (k, s) in [LimitsDetail::Compact, LimitsDetail::Full].into_iter().enumerate() {
+        l.controls.push((r(cx + k as i32 * cstep, y, cw, p(32.0)), Ctl::Detail(s)));
+    }
+    // what compact and full mean, right under their choice
+    y += p(36.0);
+    l.labels.push((r(pad, y, inner, p(18.0)), Label::UsageHint));
+    y += p(30.0);
     l.labels.push((r(pad, y, inner - p(180.0), p(28.0)), Label::SavedNote));
     l.controls.push((r(pad + inner - p(170.0), y, p(170.0), p(28.0)), Ctl::OpenConfig));
     y += p(44.0);
@@ -399,6 +450,11 @@ mod tests {
                 Ctl::Theme(ThemeSetting::Dark),
                 Ctl::Notify(2),
                 Ctl::Startup,
+                Ctl::TrayIcon(TrayIcon::Logo),
+                Ctl::TrayIcon(TrayIcon::Usage),
+                Ctl::UsageAccount(0),
+                Ctl::Detail(LimitsDetail::Compact),
+                Ctl::Detail(LimitsDetail::Full),
                 Ctl::OpenConfig,
             ];
             for c in all {
@@ -407,14 +463,48 @@ mod tests {
                 let r = l.rect(c).unwrap();
                 assert!(r.x >= 0 && r.x + r.w <= w, "{c:?} inside the width at {scale}");
             }
-            // a subscription has no budget field
+            // a subscription has no budget field; without subscription accounts handed over only "Highest week"
             assert!(l.rect(Ctl::AccBudget(0)).is_none());
+            assert!(l.rect(Ctl::UsageAccount(1)).is_none());
             no_overlap(&l, scale);
             assert_eq!(l.hit(1, 1), None);
         }
-        // two accounts and the error line fit into the window at 100 % (more accounts scroll)
+        // two accounts and the error line: everything up to the General section fits into the window at 100 %, the
+        // usage section below it is reached by scrolling (crate::settings_window tests scroll to it)
         let l = layout(&[AccountKind::Subscription, AccountKind::Api], WIDTH_DP as i32, 1.0, true, true);
-        assert!(l.height <= HEIGHT_DP as i32, "{}", l.height);
+        let startup = l.rect(Ctl::Startup).unwrap();
+        assert!(startup.y + startup.h <= HEIGHT_DP as i32, "{startup:?}");
+    }
+
+    #[test]
+    fn usage_rows_wrap_and_hit_all_scales() {
+        for scale in [1.0, 1.5, 2.0] {
+            let w = (WIDTH_DP * scale) as i32;
+            for n in [0usize, 1, 2, 3, 5] {
+                let l = layout_all(&[AccountKind::Subscription; 2], n, w, scale, false, false, false);
+                no_overlap(&l, scale);
+                // "Highest week" and one choice per account, three per line, all inside the width and hit
+                for k in 0..=n {
+                    let c = Ctl::UsageAccount(k);
+                    let (x, y) = center(&l, c);
+                    assert_eq!(l.hit(x, y), Some(c), "scale {scale}, {n} accounts");
+                    let r = l.rect(c).unwrap();
+                    assert!(r.x >= 0 && r.x + r.w <= w, "{c:?} inside the width at {scale}");
+                    assert_eq!(r.y, l.rect(Ctl::UsageAccount(0)).unwrap().y + (k / USAGE_PER_LINE) as i32 * (40.0 * scale).round() as i32);
+                }
+                assert!(l.rect(Ctl::UsageAccount(n + 1)).is_none());
+                // the rows follow each other: icon, account lines, detail, then the footer
+                let icon = l.rect(Ctl::TrayIcon(TrayIcon::Usage)).unwrap();
+                let last = l.rect(Ctl::UsageAccount(n)).unwrap();
+                let detail = l.rect(Ctl::Detail(LimitsDetail::Full)).unwrap();
+                let open = l.rect(Ctl::OpenConfig).unwrap();
+                assert!(icon.y + icon.h <= l.rect(Ctl::UsageAccount(0)).unwrap().y);
+                assert!(last.y + last.h <= detail.y && detail.y + detail.h <= open.y && open.y + open.h <= l.height);
+                // more accounts make the page taller by whole lines
+                let more = layout_all(&[AccountKind::Subscription; 2], n + USAGE_PER_LINE, w, scale, false, false, false);
+                assert_eq!(more.height - l.height, (40.0 * scale).round() as i32);
+            }
+        }
     }
 
     #[test]

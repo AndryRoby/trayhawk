@@ -1,5 +1,5 @@
 // Model prices for the API-equivalent cost of a transcript. The app never asks the network; the table is compiled in.
-// Prices: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-08). USD per million tokens.
+// Prices: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-25). USD per million tokens.
 // Model IDs checked on https://platform.claude.com/docs/en/about-claude/models/overview and
 // https://platform.claude.com/docs/en/about-claude/model-deprecations (same day).
 use crate::costs::Usage;
@@ -48,6 +48,7 @@ pub const MODELS: &[Model] = &[
     m("claude-mythos-5-1", r(10.0, 12.50, 20.0, 0.25, 50.0), true),
     m("claude-fable-5", r(10.0, 12.50, 20.0, 1.0, 50.0), true),
     m("claude-mythos-5", r(10.0, 12.50, 20.0, 1.0, 50.0), true),
+    fast(m("claude-opus-5-6", r(4.0, 5.0, 8.0, 0.20, 20.0), true), 8.0, 40.0),
     fast(m("claude-opus-5-5", r(4.0, 5.0, 8.0, 0.20, 20.0), true), 8.0, 40.0),
     fast(m("claude-opus-5", r(5.0, 6.25, 10.0, 0.50, 25.0), true), 10.0, 50.0),
     m("claude-opus-4-8", r(5.0, 6.25, 10.0, 0.50, 25.0), true),
@@ -56,6 +57,7 @@ pub const MODELS: &[Model] = &[
     m("claude-opus-4-5", r(5.0, 6.25, 10.0, 0.50, 25.0), false),
     m("claude-opus-4-1", r(15.0, 18.75, 30.0, 1.50, 75.0), false),
     m("claude-opus-4", r(15.0, 18.75, 30.0, 1.50, 75.0), false),
+    m("claude-sonnet-5-6", r(2.0, 2.50, 4.0, 0.10, 10.0), true),
     m("claude-sonnet-5-5", r(2.0, 2.50, 4.0, 0.10, 10.0), true),
     m("claude-sonnet-5", r(2.0, 2.50, 4.0, 0.20, 10.0), true),
     m("claude-sonnet-4-6", r(3.0, 3.75, 6.0, 0.30, 15.0), true),
@@ -153,6 +155,9 @@ mod tests {
     fn cache_writes_are_priced_apart() {
         // Opus 5.5: 1000 tokens written for 5 minutes = 0.005 USD, for 1 hour = 0.008 USD
         assert!(close(cost_usd("claude-opus-5-5", &usage(0, 0, 1000, 0, 0), false, false).unwrap(), 0.005));
+        assert!(close(cost_usd("claude-opus-5-6", &usage(1_000_000, 1_000_000, 0, 0, 0), false, false).unwrap(), 24.0));
+        assert!(close(cost_usd("claude-opus-5-6", &usage(1_000_000, 1_000_000, 0, 0, 0), true, false).unwrap(), 48.0));
+        assert!(close(cost_usd("claude-sonnet-5-6", &usage(1_000_000, 1_000_000, 0, 0, 0), false, false).unwrap(), 12.0));
         assert!(close(cost_usd("claude-opus-5-5", &usage(0, 0, 0, 1000, 0), false, false).unwrap(), 0.008));
         // all kinds at once: 1M each
         let all = cost_usd("claude-opus-5-5", &usage(1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000), false, false).unwrap();

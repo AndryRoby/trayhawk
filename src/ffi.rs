@@ -147,9 +147,10 @@ pub fn local_time_parts(unix: u64) -> SYSTEMTIME {
     local
 }
 
-/// Attaches output to the command line the windowed app was started from (for --snapshot and --write-icon).
-pub fn attach_parent_console() {
-    unsafe { AttachConsole(u32::MAX) };
+/// Attaches output to the command line the windowed app was started from (for --snapshot and --write-icon). False when it
+/// was not started from one (Explorer, a shortcut).
+pub fn attach_parent_console() -> bool {
+    unsafe { AttachConsole(u32::MAX) != 0 }
 }
 
 // --- Window ---
@@ -263,6 +264,7 @@ pub struct TRACKMOUSEEVENT {
 }
 
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_ERASEBKGND: u32 = 0x0014;
@@ -334,6 +336,7 @@ pub const FW_BOLD: i32 = 700;
 pub const DEFAULT_CHARSET: u32 = 1;
 pub const OUT_TT_PRECIS: u32 = 4;
 pub const CLIP_DEFAULT_PRECIS: u32 = 0;
+pub const NONANTIALIASED_QUALITY: u32 = 3;
 pub const ANTIALIASED_QUALITY: u32 = 4;
 pub const CLEARTYPE_QUALITY: u32 = 5;
 pub const DEFAULT_PITCH: u32 = 0;

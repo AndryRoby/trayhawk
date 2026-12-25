@@ -3,6 +3,7 @@
 // A missing file means defaults. Invalid JSON or a field of the wrong type also means defaults, and the window shows the error.
 // Unknown fields are ignored. Folder paths expand %NAME% variables and turn / into \.
 use crate::json::{self, J};
+use crate::limits::WindowKey;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -92,7 +93,8 @@ impl Default for CsvColumns {
 pub struct CsvConfig {
     pub path: PathBuf,
     pub columns: CsvColumns,
-    /// Value in the file to "five_hour" or "seven_day". Those two always map to themselves.
+    /// Value in the file to "five_hour", "seven_day" or "seven_day:<model>" (the week of one model). The public names
+    /// always map to themselves.
     pub windows: Vec<(String, String)>,
 }
 
@@ -100,15 +102,31 @@ impl CsvConfig {
     pub fn new(path: PathBuf) -> CsvConfig {
         CsvConfig { path, columns: CsvColumns::default(), windows: Vec::new() }
     }
-    /// Public window name ("five_hour", "seven_day") of a value in the file, None for an unknown value.
-    pub fn window(&self, value: &str) -> Option<&'static str> {
+    /// Window of a value in the file, None for an unknown value.
+    pub fn window(&self, value: &str) -> Option<WindowKey> {
         let mapped = self.windows.iter().find(|(k, _)| k == value).map(|(_, v)| v.as_str()).unwrap_or(value);
-        match mapped {
-            "five_hour" => Some("five_hour"),
-            "seven_day" => Some("seven_day"),
-            _ => None,
-        }
+        WindowKey::parse(mapped)
     }
+}
+
+/// What the tray icon shows ("tray_icon").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TrayIcon {
+    /// The TrayHawk logo.
+    #[default]
+    Logo,
+    /// The week's usage in percent of one account, coloured by the forecast (crate::tray_icon).
+    Usage,
+}
+
+/// How much the account header says about the limits ("limits_detail").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LimitsDetail {
+    /// Percent, reset and one forecast sentence.
+    #[default]
+    Compact,
+    /// Also the pace (24 h, 3 h, average), the budget to the reset and the model windows.
+    Full,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +145,13 @@ pub struct Config {
     /// How the accounts are ordered in the window ("account_order").
     pub account_order: AccountOrder,
     pub notifications: Notifications,
+    pub tray_icon: TrayIcon,
+    /// Account whose week the usage icon shows: its limits key or its name (any case); None = the highest week.
+    pub tray_usage_account: Option<String>,
+    pub limits_detail: LimitsDetail,
+    /// "Refresh limits now": the program and its arguments, started without a shell (crate::refresh). None or an empty
+    /// array = no menu item.
+    pub limits_refresh_command: Option<Vec<String>>,
 }
 
 /// "auto": by `order`, then by the last activity; "manual": by `order` only (set by dragging in the settings).
@@ -169,6 +194,10 @@ impl Default for Config {
             show_account_cost: true,
             account_order: AccountOrder::Auto,
             notifications: Notifications::default(),
+            tray_icon: TrayIcon::Logo,
+            tray_usage_account: None,
+            limits_detail: LimitsDetail::Compact,
+            limits_refresh_command: None,
         }
     }
 }
@@ -291,9 +320,9 @@ pub fn parse_with(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Co
                 if let Some(w) = present(v, "windows") {
                     let J::Obj(pairs) = w else { return Err("limits_csv.windows: expected an object".into()) };
                     for (k, val) in pairs {
-                        match val.s() {
-                            Some(s @ ("five_hour" | "seven_day")) => csv.windows.push((k.clone(), s.to_string())),
-                            _ => return Err(format!("limits_csv.windows.{k}: expected \"five_hour\" or \"seven_day\"")),
+                        match val.s().filter(|s| WindowKey::parse(s).is_some()) {
+                            Some(s) => csv.windows.push((k.clone(), s.trim().to_string())),
+                            _ => return Err(format!("limits_csv.windows.{k}: expected \"five_hour\", \"seven_day\" or \"seven_day:<model>\"")),
                         }
                     }
                 }
@@ -319,6 +348,36 @@ pub fn parse_with(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Co
         n.waiting = opt_bool(v, "waiting", "notifications.waiting")?.unwrap_or(true);
         n.started = opt_bool(v, "started", "notifications.started")?.unwrap_or(true);
         n.finished = opt_bool(v, "finished", "notifications.finished")?.unwrap_or(true);
+    }
+    if let Some(v) = present(&root, "tray_icon") {
+        c.tray_icon = match v.s() {
+            Some("logo") => TrayIcon::Logo,
+            Some("usage") => TrayIcon::Usage,
+            _ => return Err("tray_icon: expected \"logo\" or \"usage\"".into()),
+        };
+    }
+    c.tray_usage_account = opt_string(&root, "tray_usage_account", "tray_usage_account")?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(v) = present(&root, "limits_detail") {
+        c.limits_detail = match v.s() {
+            Some("compact") => LimitsDetail::Compact,
+            Some("full") => LimitsDetail::Full,
+            _ => return Err("limits_detail: expected \"compact\" or \"full\"".into()),
+        };
+    }
+    if let Some(v) = present(&root, "limits_refresh_command") {
+        let J::Arr(list) = v else { return Err("limits_refresh_command: expected an array of strings".into()) };
+        let mut args = Vec::new();
+        for (i, a) in list.iter().enumerate() {
+            match a.s() {
+                // taken literally: no %NAME% expansion, so "%PATH%" reaches the program as written
+                Some(s) if !s.contains('\0') => args.push(s.to_string()),
+                _ => return Err(format!("limits_refresh_command[{i}]: expected a string")),
+            }
+        }
+        if args.first().is_some_and(|p| p.trim().is_empty()) {
+            return Err("limits_refresh_command[0]: expected a program".into());
+        }
+        c.limits_refresh_command = Some(args).filter(|a| !a.is_empty());
     }
     Ok(c)
 }
@@ -474,9 +533,9 @@ mod tests {
         let csv = o.limits_csv.unwrap();
         assert_eq!(csv.columns.account, "acct");
         assert_eq!(csv.columns.resets_at, "rst");
-        assert_eq!(csv.window("week"), Some("seven_day"));
-        assert_eq!(csv.window("5h"), Some("five_hour"));
-        assert_eq!(csv.window("seven_day"), Some("seven_day"));
+        assert_eq!(csv.window("week"), Some(WindowKey::SevenDay));
+        assert_eq!(csv.window("5h"), Some(WindowKey::FiveHour));
+        assert_eq!(csv.window("seven_day"), Some(WindowKey::SevenDay));
         assert_eq!(csv.window("week-other"), None);
         assert!(parse_with(r#"{"limits_csv":{"path":"D:\\l.csv","windows":{"week":"month"}}}"#, &env).is_err());
 
@@ -504,6 +563,60 @@ mod tests {
         let e = parse_with(r#"{"account_order":"by name"}"#, &env).unwrap_err();
         assert_eq!(e, "account_order: expected \"auto\" or \"manual\"");
         assert!(parse_with(r#"{"account_order":1}"#, &env).is_err());
+    }
+
+    #[test]
+    fn model_windows_in_the_csv_mapping() {
+        let o = parse_with(
+            r#"{"limits_csv":{"path":"D:\\l.csv","windows":{"week":"seven_day","week-fable":"seven_day:Fable","wm":" seven_day:Model 2.1 "}}}"#,
+            &env,
+        )
+        .unwrap();
+        let csv = o.limits_csv.unwrap();
+        assert_eq!(csv.window("week-fable"), Some(WindowKey::Model("Fable".into())));
+        assert_eq!(csv.window("wm"), Some(WindowKey::Model("Model 2.1".into())));
+        // written straight into the file, without a mapping, a model window is known too
+        assert_eq!(csv.window("seven_day:Fable"), Some(WindowKey::Model("Fable".into())));
+        assert_eq!(csv.window("five_hour:Fable"), None, "only weeks of a model");
+        for bad in [r#""seven_day:""#, r#""seven_day:a,b""#, r#""seven_day:a\"b""#, r#""Fable""#, "1"] {
+            let e = parse_with(&format!(r#"{{"limits_csv":{{"path":"D:\\l.csv","windows":{{"w":{bad}}}}}}}"#), &env).unwrap_err();
+            assert!(e.contains("seven_day:<model>"), "{bad}: {e}");
+        }
+        assert_eq!(WindowKey::parse(&format!("seven_day:{}", "m".repeat(41))), None);
+        assert_eq!(WindowKey::Model("Fable".into()).name(), "seven_day:Fable");
+        assert_eq!(WindowKey::Model("Fable".into()).length(), 7 * 24 * 3600);
+        assert_eq!(WindowKey::FiveHour.length(), 5 * 3600);
+    }
+
+    #[test]
+    fn tray_icon_usage_account_detail_and_refresh_command() {
+        let d = parse_with("{}", &env).unwrap();
+        assert_eq!(
+            (d.tray_icon, d.tray_usage_account.clone(), d.limits_detail, d.limits_refresh_command.clone()),
+            (TrayIcon::Logo, None, LimitsDetail::Compact, None)
+        );
+        let c = parse_with(
+            r#"{"tray_icon":"usage","tray_usage_account":" Work ","limits_detail":"full","limits_refresh_command":["node","C:\\a b\\x.mjs","--force","%PATH%"]}"#,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(c.tray_icon, TrayIcon::Usage);
+        assert_eq!(c.tray_usage_account.as_deref(), Some("Work"));
+        assert_eq!(c.limits_detail, LimitsDetail::Full);
+        assert_eq!(c.limits_refresh_command, Some(vec!["node".to_string(), r"C:\a b\x.mjs".into(), "--force".into(), "%PATH%".into()]), "taken literally");
+        let n = parse_with(r#"{"tray_icon":null,"tray_usage_account":"","limits_detail":null,"limits_refresh_command":[]}"#, &env).unwrap();
+        assert_eq!((n.tray_icon, n.tray_usage_account, n.limits_detail, n.limits_refresh_command), (TrayIcon::Logo, None, LimitsDetail::Compact, None));
+        for (bad, field) in [
+            (r#"{"tray_icon":"number"}"#, "tray_icon: expected \"logo\" or \"usage\""),
+            (r#"{"tray_icon":true}"#, "tray_icon: expected \"logo\" or \"usage\""),
+            (r#"{"tray_usage_account":1}"#, "tray_usage_account: expected a string"),
+            (r#"{"limits_detail":"all"}"#, "limits_detail: expected \"compact\" or \"full\""),
+            (r#"{"limits_refresh_command":"node x.mjs"}"#, "limits_refresh_command: expected an array of strings"),
+            (r#"{"limits_refresh_command":["node",1]}"#, "limits_refresh_command[1]: expected a string"),
+            (r#"{"limits_refresh_command":[" ","x"]}"#, "limits_refresh_command[0]: expected a program"),
+        ] {
+            assert_eq!(parse_with(bad, &env).unwrap_err(), field, "{bad}");
+        }
     }
 
     #[test]

@@ -117,6 +117,34 @@ pub fn thumb_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     (((w as f64 * k).round() as u32).clamp(1, max_w), ((h as f64 * k).round() as u32).clamp(1, max_h))
 }
 
+/// Pixels (0xAARRGGBB, premultiplied alpha) scaled down to `nw` × `nh` by the average of the area under each new pixel.
+/// Returns a copy when the size is the same; never scales up.
+pub fn scale_down(px: &[u32], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u32> {
+    let (nw, nh) = (nw.min(w), nh.min(h));
+    if (nw, nh) == (w, h) || nw == 0 || nh == 0 || px.len() < (w * h) as usize {
+        return px.to_vec();
+    }
+    let mut out = Vec::with_capacity((nw * nh) as usize);
+    for y in 0..nh {
+        let (y0, y1) = (y * h / nh, ((y + 1) * h).div_ceil(nh));
+        for x in 0..nw {
+            let (x0, x1) = (x * w / nw, ((x + 1) * w).div_ceil(nw));
+            let mut sum = [0u32; 4];
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let c = px[(yy * w + xx) as usize];
+                    for (i, s) in sum.iter_mut().enumerate() {
+                        *s += (c >> (24 - 8 * i)) & 255;
+                    }
+                }
+            }
+            let n = (y1 - y0) * (x1 - x0);
+            out.push(sum.iter().fold(0, |c, s| (c << 8) | ((s + n / 2) / n)));
+        }
+    }
+    out
+}
+
 /// Base64 decoding (standard alphabet, with or without padding; spaces and line breaks are skipped).
 pub fn base64_decode(t: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(t.len() / 4 * 3);
@@ -630,6 +658,22 @@ pub fn open(image: ImageRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_down_averages_and_keeps_the_whole_image() {
+        // 4 x 2: left half red, right half blue, opaque
+        let (r, b) = (0xFFFF_0000u32, 0xFF00_00FFu32);
+        let px = [r, r, b, b, r, r, b, b];
+        assert_eq!(scale_down(&px, 4, 2, 2, 1), vec![r, b], "both halves are still there, nothing is cut off");
+        assert_eq!(scale_down(&px, 4, 2, 1, 1), vec![0xFF80_0080]);
+        // the same size and a larger one: the pixels as they are
+        assert_eq!(scale_down(&px, 4, 2, 4, 2), px.to_vec());
+        assert_eq!(scale_down(&px, 4, 2, 9, 9), px.to_vec());
+        // sizes that do not divide
+        let out = scale_down(&vec![0x8040_2010u32; 360 * 240], 360, 240, 254, 169);
+        assert_eq!(out.len(), 254 * 169);
+        assert!(out.iter().all(|c| *c == 0x8040_2010));
+    }
 
     const PNG: &[u8] = include_bytes!("../tests/fixtures/image.png");
     const JPG: &[u8] = include_bytes!("../tests/fixtures/image.jpg");
