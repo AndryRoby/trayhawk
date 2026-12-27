@@ -102,18 +102,18 @@ fn main() {
             // tokens and API-equivalent cost of this month: the first round reads every transcript of the month, the next
             // one only checks lengths
             use trayhawk::costs::{format_tokens, CostScanner};
-            let dirs: Vec<PathBuf> = accounts.iter().map(|a| a.dir.clone()).collect();
+            let dirs: Vec<(PathBuf, bool)> = accounts.iter().map(|a| (a.dir.clone(), a.is_api() || cfg.show_account_cost)).collect();
             let mut costs = CostScanner::default();
             let start = std::time::Instant::now();
-            costs.scan(&dirs, now());
+            costs.scan_accounts(&dirs, now());
             let first = start.elapsed();
             let stats = costs.stats;
             let start = std::time::Instant::now();
-            costs.scan(&dirs, now());
+            costs.scan_accounts(&dirs, now());
             let next = start.elapsed();
-            // a minute later every project folder is listed again (idle ones are listed once a minute)
+            // a minute later every project folder is listed again
             let start = std::time::Instant::now();
-            costs.scan(&dirs, now() + 61);
+            costs.scan_accounts(&dirs, now() + 61);
             let full = start.elapsed();
             println!(
                 "costs: first round {:?} ({} transcripts, {:.1} MB read, {} usage lines), next round {:?}, round listing every project {:?}",
@@ -126,7 +126,7 @@ fn main() {
             );
             let report = costs.report();
             for a in &accounts {
-                if let Some(c) = report.get(&a.dir) {
+                if let Some(c) = report.get(&a.dir).filter(|c| c.month_counted) {
                     let m = &c.month;
                     let unpriced = if m.unpriced.is_empty() { String::new() } else { format!(", no price: {}", m.unpriced.join(", ")) };
                     println!(
@@ -161,7 +161,7 @@ fn main() {
             let (sessions, _) = scanner.sessions(&accounts, now());
             scan_time += scan_start.elapsed();
             if let (Some(t), Some(s)) = (timeline.as_mut(), sessions.first()) {
-                t.refresh(&s.agents);
+                t.refresh_changed(&s.agents, &|p| scanner.may_have_changed(p));
             }
         }
         let round = start.elapsed() / rounds;

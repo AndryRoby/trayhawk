@@ -116,7 +116,7 @@ def self_test():
         assert top == f"{sha256(data)}  {os.path.basename(first)}", top
         notes = read(os.path.join(out, "RELEASE_NOTES.md")).decode("utf-8")
         assert notes.startswith(INTRO), "release notes lack the introduction"
-        assert "### Added" in notes, "release notes lack the CHANGELOG section"
+        assert "\n### " in notes, "release notes lack the CHANGELOG section"
     print("self-test ok")
 
 

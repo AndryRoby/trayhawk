@@ -7,7 +7,40 @@ All notable changes to this project are listed here. The format follows
 
 - A winget package.
 - Code signing of the executables.
-- A cache for the cost scan.
+- A cache for the cost scan, so that a start does not read the whole month again.
+
+## [0.3.2] - 2026-12-27
+
+TrayHawk needs far less CPU and memory with a lot of real data. Nothing changes in your settings.
+
+Measured on real data (73 GB of transcripts, 73 sessions in the last 3 days, several of them at work), both
+versions side by side for 330 seconds. CPU is the share of one core, memory is private memory.
+
+| | 0.3.1 | 0.3.2 | 0.3.2, `show_account_cost`: `false` |
+| --- | --- | --- | --- |
+| In the tray, window never opened | 8.7%, 137 MB | 0.6%, 27 MB | 0.7%, 13 MB |
+| Window visible | 10.5%, 144 MB | 1.9%, 39 MB | 1.8%, 25 MB |
+
+### Fixed
+
+- CPU: every two seconds TrayHawk opened every agent transcript of the last hour only to ask when it last changed, and it listed all
+  project folders every second. Now Windows reports which files change (`ReadDirectoryChangesW`) and only those are read. The
+  project folders and the agents of recent sessions are still listed once a minute as a safety net.
+- The window is drawn again only when something in it changes, not whenever a running session writes a line.
+- Memory: the open session kept room for everything it had read once, up to 24 MB for each transcript. A counted request takes 30
+  bytes instead of at least 41 bytes in two places, and a session that rested for a day keeps only its sum.
+- With `show_account_cost` set to `false`, the transcripts that only the hidden monthly sum of a subscription account needed are
+  not read any more. After a start that was 18.8 GB instead of 44.7 GB here.
+- The tokens of an agent that went on for more than an hour while its session rested could be missing until the session went on.
+- The duration of a running session and of a wait changes on time instead of up to a minute later.
+
+### Changed
+
+- The tokens of a session that goes on in a project without a change in the last hour show within about 5 seconds instead of up to a
+  minute.
+- `trayhawk.exe` is 1.98 MB (1,975,296 bytes, in 0.3.1 1,816,576).
+- The README and [docs/performance.md](https://github.com/AndryRoby/trayhawk/blob/main/docs/performance.md) give numbers measured on
+  real data. The numbers of 0.3.1 came from the small demo data and did not show what real data costs.
 
 ## [0.3.1] - 2026-12-25
 
@@ -149,6 +182,7 @@ First public release.
 - English and Slovak, light and dark, per-monitor DPI.
 - Masking of secret-looking strings. No network access.
 
+[0.3.2]: https://github.com/AndryRoby/trayhawk/releases/tag/v0.3.2
 [0.3.1]: https://github.com/AndryRoby/trayhawk/releases/tag/v0.3.1
 [0.2.0]: https://github.com/AndryRoby/trayhawk/releases/tag/v0.2.0
 [0.1.0]: https://github.com/AndryRoby/trayhawk/releases/tag/v0.1.0

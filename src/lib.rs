@@ -29,4 +29,5 @@ pub mod thumbnails;
 pub mod tray_icon;
 pub mod tray_menu;
 pub mod tray_toggle;
+pub mod watch;
 pub mod window;

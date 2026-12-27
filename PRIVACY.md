@@ -12,7 +12,8 @@ It never talks to an Anthropic service and never reads a token: `.credentials.js
 
 - **Session transcripts**, read-only: `<account folder>\projects\**\*.jsonl` under each Claude Code folder it watches
   (`.claude*` in your profile, `CLAUDE_CONFIG_DIR`, folders you add). This is where the sessions, timelines, tokens and
-  costs come from.
+  costs come from. Windows tells TrayHawk the names of the files that change in these account folders, so that it opens
+  only the transcripts that did change; names of other files are dropped at once.
 - **Images** that the transcripts point to, for thumbnails. Images on a network share and images inside a `.secrets`
   folder are never read.
 - **`.claude.json`** only when you use an `{email}` template in the settings (in `name`, `limits_key` or

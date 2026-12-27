@@ -12,7 +12,7 @@ pub enum Exe {
     Console,
 }
 
-/// "trayhawk 0.3.1"
+/// "trayhawk 0.3.2"
 pub fn version_line() -> String {
     format!("trayhawk {}", env!("CARGO_PKG_VERSION"))
 }

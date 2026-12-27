@@ -62,8 +62,8 @@ or point to a limits CSV file.
 | `default_limits_key` | text | `"{name}"` | Key template used to find an account in the limits CSV file. |
 | `title_pattern` | text or `null` | `null` | How a session gets its title, see below. |
 | `limits_csv` | path or object or `null` | `null` | A CSV file with usage limits, see [limits.md](limits.md). |
-| `show_costs` | `true` or `false` | `true` | `false` shows no tokens and no prices and does not read the month of transcripts for them. |
-| `show_account_cost` | `true` or `false` | `true` | `false` hides the line "API-equivalent: … this month" under a subscription account, so its header shows only the limits. Tokens and prices of sessions and the monthly sum of API accounts stay (they follow `show_costs`). |
+| `show_costs` | `true` or `false` | `true` | `false` shows no tokens and no prices and does not read the transcripts for them. |
+| `show_account_cost` | `true` or `false` | `true` | `false` hides the line "API-equivalent: … this month" under a subscription account, so its header shows only the limits. Tokens and prices of sessions and the monthly sum of API accounts stay (they follow `show_costs`). With `false` TrayHawk also reads less after a start and needs less memory, see [performance.md](performance.md#after-a-start). |
 | `account_order` | `"auto"` or `"manual"` | `"auto"` | How the accounts are ordered, see [Order of accounts](#order-of-accounts). Dragging an account in the settings sets `"manual"`. |
 | `notifications` | object | all `true` | Tray balloons: `waiting` (a session waits for approval or for your reply; needs the hooks from [limits.md](limits.md)), `started` (a new session on a watched account), `finished` (a session on a watched account ended). A missing field is `true`. |
 | `tray_icon` | `"logo"` or `"usage"` | `"logo"` | `usage` draws the week's percent of one account as the tray icon, green, orange, red or grey by the forecast (see [Usage tray icon](limits.md#usage-tray-icon)). A change shows within a second. |

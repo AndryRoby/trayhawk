@@ -53,7 +53,8 @@ Also in the window:
 1. Download the zip from [Releases](https://github.com/AndryRoby/trayhawk/releases/latest) and unpack it into a folder that will stay, for example `C:\Users\alice\TrayHawk`.
 2. Run `trayhawk.exe`. The exe is not code signed, so Windows SmartScreen may stop it once: click "More info", then "Run anyway".
 
-Your sessions show right away. Keep `trayhawk-cli.exe` next to `trayhawk.exe`: it is the console twin for the status
+Your sessions show right away. Their tokens and prices follow once the transcripts have been read (a few minutes with many
+gigabytes). Keep `trayhawk-cli.exe` next to `trayhawk.exe`: it is the console twin for the status
 line, the hooks and the commands below. No other runtime is needed.
 
 Closing the window does not quit TrayHawk: it stays in the tray, so the alerts keep coming. **Quit** is in the right-click
@@ -154,14 +155,20 @@ TrayHawk uses Windows Terminal if it is installed, otherwise PowerShell, and nee
 
 ## Performance
 
-**With a lot of real data it needs much more than it should.** On a PC where about ten Claude Code sessions were working at
-the same time, version 0.3.0 with its window visible used 17% of one core and 121 MB of private memory (measured for 60
-seconds on 27 December 2026). Version 0.3.1 has not been measured on real data yet, so expect something similar. A fix is
-in progress, and numbers measured on real data will replace this paragraph.
+Measured on real data on 27 December 2026: about 15,000 transcripts (73 GB) and 73 sessions in the last 3
+days, several of them at work. Both versions ran side by side for 330 seconds. CPU is the share of one core, memory is private memory.
 
-With the small demo data (3 accounts, 24 sessions) on a busy PC, 0.3.1 used at most 7.5 MB of private memory, 0.2% of one
-core while hidden in the tray and 1.4% with the window visible. `trayhawk.exe` is 1.8 MB and `trayhawk-cli.exe` 0.7 MB.
-How it was measured, and how to check it on your PC, is in [docs/performance.md](docs/performance.md).
+| | 0.3.1 | 0.3.2 | 0.3.2 without the monthly sum |
+| --- | --- | --- | --- |
+| In the tray, window never opened | 8.7%, 137 MB | 0.6%, 27 MB | 0.7%, 13 MB |
+| Window visible | 10.5%, 144 MB | 1.9%, 39 MB | 1.8%, 25 MB |
+
+The last column is with `show_account_cost` set to `false` in [the settings file](docs/config.md). When you close the window, the
+memory stays about as high as with the window visible.
+
+After each start, and when a new month begins, TrayHawk reads the transcripts of the month to count tokens and prices. For 45 GB that
+took two and a half minutes of one core. `trayhawk.exe` is 2.0 MB and `trayhawk-cli.exe` 0.7 MB. How it was measured, and how to
+check it on your PC, is in [docs/performance.md](docs/performance.md).
 
 ## Privacy
 
@@ -190,6 +197,7 @@ There is no installer and TrayHawk writes nothing to the registry. Two things st
 - Limits come from the status line of interactive sessions on a subscription, after the first reply. Without TrayHawk
   running, no history is recorded for the pace.
 - Without the hooks a session is only running or done.
+- The timeline shows the last 24 MB of each transcript and at most the last 6,000 steps.
 - `settings.json` points to `trayhawk-cli.exe` in the folder TrayHawk runs from. If you move that folder, the account shows as
   "partly on": undo it and turn it on again.
 - The tray balloon is shown without an app identity, so on some systems it may not appear.

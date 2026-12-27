@@ -3,17 +3,17 @@
 // output_tokens grows during the stream: per key only the line with the largest output_tokens counts.
 // Sessions (main transcript plus its agents) and the current month of each account are counted in a worker thread
 // that reads only the bytes appended since the last round.
-use crate::data::{local_time, month_key, unix_from_iso, SESSION_DAYS};
+use crate::data::{agent_files, local_time, month_key, unix_from_iso, unix_mtime, SESSION_DAYS};
 use crate::ffi::{PostMessageW, HWND};
 use crate::i18n::{self, Key, Lang};
 use crate::json::{parse, J};
 use crate::pricing;
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use crate::watch::{classify, Changes, Item, Watch};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Tokens of one request or a sum.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -271,17 +271,17 @@ pub struct Summary {
 
 pub const MAX_UNPRICED: usize = 8;
 
-/// What is kept per key: the counted tokens (u32 keeps the map small) and their price (NaN = no price).
+/// What is kept per counted request: its tokens (u32 keeps it small) and the number of its price in `Tally::prices`.
 #[derive(Clone, Copy)]
 struct Kept {
     tokens: [u32; 5],
-    usd: f64,
+    price: u16,
 }
 
 impl Kept {
-    fn new(u: &Usage, usd: Option<f64>) -> Kept {
+    fn new(u: &Usage, price: u16) -> Kept {
         let c = |v: u64| v.min(u32::MAX as u64) as u32;
-        Kept { tokens: [c(u.input), c(u.output), c(u.cache_write_5m), c(u.cache_write_1h), c(u.cache_read)], usd: usd.unwrap_or(f64::NAN) }
+        Kept { tokens: [c(u.input), c(u.output), c(u.cache_write_5m), c(u.cache_write_1h), c(u.cache_read)], price }
     }
     fn usage(&self) -> Usage {
         let t = self.tokens.map(u64::from);
@@ -289,10 +289,24 @@ impl Kept {
     }
 }
 
+/// `Kept` with its key in 30 bytes: a month can have hundreds of thousands of requests.
+#[derive(Clone, Copy)]
+#[repr(C, packed)]
+struct Packed {
+    key: u64,
+    tokens: [u32; 5],
+    price: u16,
+}
+
 /// Sum with deduplication: per key the record with the largest output_tokens (on a tie the first one).
 #[derive(Default)]
 pub struct Tally {
-    kept: HashMap<u64, Kept>,
+    /// The newest requests; merged into `kept` when there are more than a small part of it.
+    recent: HashMap<u64, Kept>,
+    /// All others, sorted by key.
+    kept: Vec<Packed>,
+    /// Model, fast, geo_us: what the price of a request depends on besides its tokens.
+    prices: Vec<(String, bool, bool)>,
     sum: Summary,
 }
 
@@ -303,39 +317,71 @@ impl Tally {
             self.sum.unpriced.push(r.model.clone());
             self.sum.unpriced.sort();
         }
-        let new = Kept::new(&r.usage, usd);
-        let Some(key) = r.key else {
-            self.apply(&new, true);
-            self.sum.requests += 1;
-            return;
-        };
-        match self.kept.entry(key) {
-            Entry::Vacant(v) => {
-                v.insert(new);
-                self.apply(&new, true);
-                self.sum.requests += 1;
-            }
-            Entry::Occupied(mut o) => {
-                if new.tokens[1] > o.get().tokens[1] {
-                    let old = o.insert(new);
-                    self.apply(&old, false);
-                    self.apply(&new, true);
+        let new = Kept::new(&r.usage, self.price_number(r));
+        if let Some(key) = r.key {
+            if let Some(old) = self.recent.get_mut(&key) {
+                if new.tokens[1] > old.tokens[1] {
+                    let old = std::mem::replace(old, new);
+                    self.replace(&old, &new, usd);
                 }
+                return;
+            }
+            if let Ok(i) = self.kept.binary_search_by_key(&key, |p| p.key) {
+                let Packed { tokens, price, .. } = self.kept[i];
+                if new.tokens[1] > tokens[1] {
+                    self.kept[i] = Packed { key, tokens: new.tokens, price: new.price };
+                    self.replace(&Kept { tokens, price }, &new, usd);
+                }
+                return;
+            }
+            self.recent.insert(key, new);
+            if self.recent.len() > (self.kept.len() / 32).max(64) {
+                self.merge();
             }
         }
+        self.sum.usage.add(&new.usage());
+        self.sum.usd += usd.unwrap_or(0.0);
+        self.sum.requests += 1;
     }
 
-    fn apply(&mut self, k: &Kept, add: bool) {
-        let u = k.usage();
-        if add {
-            self.sum.usage.add(&u);
-            if !k.usd.is_nan() {
-                self.sum.usd += k.usd;
-            }
-        } else {
-            self.sum.usage.sub(&u);
-            if !k.usd.is_nan() {
-                self.sum.usd = (self.sum.usd - k.usd).max(0.0);
+    fn replace(&mut self, old: &Kept, new: &Kept, usd: Option<f64>) {
+        self.sum.usage.sub(&old.usage());
+        let paid = self.prices.get(old.price as usize).and_then(|(m, fast, geo)| pricing::cost_usd(m, &old.usage(), *fast, *geo));
+        if let Some(paid) = paid {
+            self.sum.usd = (self.sum.usd - paid).max(0.0);
+        }
+        self.sum.usage.add(&new.usage());
+        self.sum.usd += usd.unwrap_or(0.0);
+    }
+
+    fn price_number(&mut self, r: &Record) -> u16 {
+        if let Some(i) = self.prices.iter().position(|(m, fast, geo)| *m == r.model && *fast == r.fast && *geo == r.geo_us) {
+            return i as u16;
+        }
+        // more than 65,000 different models: a damaged file, not a price list
+        if self.prices.len() < u16::MAX as usize {
+            self.prices.push((r.model.clone(), r.fast, r.geo_us));
+            return (self.prices.len() - 1) as u16;
+        }
+        u16::MAX
+    }
+
+    /// Moves `recent` into the sorted `kept`, from the back so that nothing is copied aside.
+    fn merge(&mut self) {
+        let mut new: Vec<Packed> = self.recent.drain().map(|(key, k)| Packed { key, tokens: k.tokens, price: k.price }).collect();
+        new.sort_unstable_by_key(|p| p.key);
+        let mut i = self.kept.len();
+        self.kept.reserve_exact(new.len());
+        self.kept.extend_from_slice(&new);
+        let mut to = self.kept.len();
+        while let Some(&n) = new.last() {
+            to -= 1;
+            if i > 0 && { self.kept[i - 1].key } > { n.key } {
+                i -= 1;
+                self.kept[to] = self.kept[i];
+            } else {
+                self.kept[to] = n;
+                new.pop();
             }
         }
     }
@@ -351,6 +397,8 @@ impl Tally {
 #[derive(Clone, Debug, Default)]
 pub struct AccountCosts {
     pub month: Summary,
+    /// False: only the sessions were counted, because the window shows no monthly sum of this account.
+    pub month_counted: bool,
     pub sessions: HashMap<PathBuf, Summary>,
 }
 
@@ -358,11 +406,14 @@ pub struct AccountCosts {
 pub type CostReport = HashMap<PathBuf, AccountCosts>;
 
 /// Appended bytes are read in pieces of this size (a month can be hundreds of MB).
-pub const READ_CHUNK: usize = 8 * 1024 * 1024;
+pub const READ_CHUNK: usize = 1024 * 1024;
 /// Session folders changed within this time are walked for new agent transcripts every round.
 const FRESH_S: i64 = 3600;
-/// Project folders without a fresh change are listed this often.
+/// The folders are listed this often; in between a watch tells which transcripts changed. When it lost changes, all of
+/// them are listed at once, but never more often than this; without a watch the project folders with a fresh change every round.
 const COLD_LIST_S: i64 = 60;
+/// A session without a change for this long keeps only its sum. When it goes on, its transcripts are read once more.
+const SEAL_S: i64 = 86400;
 
 struct FileScan {
     pos: u64,
@@ -370,19 +421,18 @@ struct FileScan {
     /// An unfinished line grew over the limit and was dropped: skip up to its newline.
     skip: bool,
     /// Main transcript of the session this file belongs to.
-    session: PathBuf,
-    name: String,
+    session: Arc<Path>,
 }
 
 impl FileScan {
-    fn new(session: PathBuf, name: String) -> FileScan {
-        FileScan { pos: 0, rest: Vec::new(), skip: false, session, name }
+    fn new(session: Arc<Path>) -> FileScan {
+        FileScan { pos: 0, rest: Vec::new(), skip: false, session }
     }
 
     /// Hands the whole lines of a freshly read piece (the rest of the previous piece plus this one up to the last
     /// newline) to `f` and keeps the unfinished last line. A last line over `cap` bytes is dropped and the next piece
     /// is skipped up to its newline.
-    fn feed(&mut self, mut chunk: &[u8], cap: usize, mut f: impl FnMut(&[u8], &str)) {
+    fn feed(&mut self, mut chunk: &[u8], cap: usize, mut f: impl FnMut(&[u8])) {
         if self.skip {
             let Some(i) = chunk.iter().position(|&b| b == b'\n') else { return };
             chunk = &chunk[i + 1..];
@@ -390,11 +440,11 @@ impl FileScan {
         }
         if let Some(last) = chunk.iter().rposition(|&b| b == b'\n') {
             if self.rest.is_empty() {
-                f(&chunk[..last], &self.name);
+                f(&chunk[..last]);
             } else {
                 let mut joined = std::mem::take(&mut self.rest);
                 joined.extend_from_slice(&chunk[..last]);
-                f(&joined, &self.name);
+                f(&joined);
             }
             chunk = &chunk[last + 1..];
         }
@@ -402,6 +452,50 @@ impl FileScan {
         if self.rest.len() > cap {
             self.rest = Vec::new();
             self.skip = true;
+        }
+    }
+
+    /// Reads up to `remaining` bytes from the current place of `f` and hands every usage record of the whole lines to
+    /// `on`. Gives the number of bytes read.
+    fn read(&mut self, f: &mut std::fs::File, mut remaining: u64, path: &Path, mut on: impl FnMut(&Record)) -> u64 {
+        let name = path.to_string_lossy();
+        let mut buf = vec![0u8; remaining.min(READ_CHUNK as u64) as usize];
+        let mut total = 0;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = match f.read(&mut buf[..want]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            remaining -= n as u64;
+            self.pos += n as u64;
+            total += n as u64;
+            self.feed(&buf[..n], crate::data::MAX_PARTIAL_LINE, |bytes| {
+                bytes.split(|&b| b == b'\n').filter_map(|line| parse_record(line, &name)).for_each(|r| on(&r));
+            });
+        }
+        total
+    }
+}
+
+/// The sum of a session; with `tally` None ("sealed") without the memory of its single requests.
+#[derive(Default)]
+struct SessionSum {
+    tally: Option<Tally>,
+    sealed: Summary,
+    changed_at: i64,
+}
+
+impl SessionSum {
+    fn summary(&self) -> &Summary {
+        self.tally.as_ref().map_or(&self.sealed, Tally::summary)
+    }
+
+    fn seal_if_idle(&mut self, t: i64) {
+        if t - self.changed_at > SEAL_S {
+            if let Some(tally) = self.tally.take() {
+                self.sealed = tally.sum;
+            }
         }
     }
 }
@@ -414,12 +508,213 @@ struct SessionDir {
 
 #[derive(Default)]
 struct AccountScan {
+    watch: Watch,
+    /// Time of the last round that listed the folders, and whether changes were lost since then.
+    listed_at: Option<i64>,
+    lost: bool,
+    /// The watch could not say what changed, so a transcript of a session that rests may have changed too: its folder is
+    /// walked again, for all of them together at most every COLD_LIST_S.
+    missed: bool,
+    walked_all_at: i64,
+    /// Without the monthly sum only sessions of the last days are read.
+    with_month: bool,
     /// Project folder to (newest change seen in it, time of the last listing).
     projects: HashMap<PathBuf, (i64, Option<i64>)>,
     files: HashMap<PathBuf, FileScan>,
     session_dirs: HashMap<PathBuf, SessionDir>,
     month: Tally,
-    sessions: HashMap<PathBuf, Tally>,
+    sessions: HashMap<Arc<Path>, SessionSum>,
+}
+
+impl AccountScan {
+    /// The transcripts the watch reported since the last round. Sets `lost` when only a listing can tell.
+    fn changed_files(&mut self, account: &Path, root: &Path, t: i64, since: i64) -> Vec<Work> {
+        let Changes::Known(changes) = self.watch.poll(account, t) else {
+            self.lost = true;
+            self.missed = true;
+            return Vec::new();
+        };
+        let mut files: HashMap<PathBuf, PathBuf> = HashMap::new();
+        for c in &changes {
+            let (file, session) = match classify(root, c) {
+                Item::Main(p) => (p.clone(), p),
+                Item::Agent { file, session } => (file, session),
+                Item::Unclear => {
+                    self.lost = true;
+                    continue;
+                }
+                // a transcript in a new folder is reported by itself; a folder moved here waits for the next listing
+                Item::SessionFolder(_) | Item::Other => continue,
+            };
+            // the project folder under a short name: the same file must not count twice
+            let short = |p: &Path| p.file_name().is_some_and(|n| n.to_string_lossy().contains('~')) && !self.projects.contains_key(p);
+            if session.parent().is_some_and(short) {
+                self.lost = true;
+                continue;
+            }
+            if !self.with_month && !self.sessions.contains_key(session.as_path()) {
+                // an old session goes on, whose other transcripts were not needed so far
+                let agents = agent_files(&session.with_extension("")).into_iter().filter(|(_, mtime, _)| *mtime >= since);
+                files.extend(agents.map(|(p, _, _)| (p, session.clone())));
+                files.insert(session.clone(), session.clone());
+            }
+            files.insert(file, session);
+        }
+        let mut work = Vec::new();
+        for (file, session) in files {
+            match std::fs::metadata(&file) {
+                Ok(m) if m.is_file() => work.push(Work { len: m.len(), mtime: unix_mtime(&m), file, session }),
+                Ok(_) => {}
+                // held by another program for a moment: asked again after the next listing
+                Err(e) => self.lost |= e.kind() != std::io::ErrorKind::NotFound,
+            }
+        }
+        work
+    }
+
+    /// The transcripts found in the folders; None when the folder cannot be read.
+    fn list(&mut self, root: &Path, t: i64, since: i64) -> Option<Vec<Work>> {
+        let projects = std::fs::read_dir(root).ok()?;
+        self.listed_at = Some(t);
+        self.lost = false;
+        let all = self.missed && self.watch.is_on() && !(0..COLD_LIST_S).contains(&(t - self.walked_all_at));
+        if all {
+            self.missed = false;
+            self.walked_all_at = t;
+        }
+        let mut work = Vec::new();
+        for p in projects.flatten() {
+            if !p.file_type().map(|f| f.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let project = p.path();
+            // a project without a change within FRESH_S is listed only every COLD_LIST_S
+            let state = self.projects.entry(project.clone()).or_insert((0, None));
+            if !all && t - state.0 > FRESH_S && state.1.is_some_and(|l| (0..COLD_LIST_S).contains(&(t - l))) {
+                continue;
+            }
+            state.1 = Some(t);
+            let Ok(entries) = std::fs::read_dir(&project) else { continue };
+            // name without extension to mtime of the main transcripts; session folders with their mtime
+            let mut mains: HashMap<String, i64> = HashMap::new();
+            let mut folders: Vec<(String, i64)> = Vec::new();
+            for e in entries.flatten() {
+                // Windows gives the metadata from the directory listing without another call
+                let Ok(meta) = e.metadata() else { continue };
+                let name = e.file_name().to_string_lossy().into_owned();
+                let m = unix_mtime(&meta);
+                state.0 = state.0.max(m);
+                if meta.is_dir() {
+                    folders.push((name, m));
+                } else if let Some(stem) = name.strip_suffix(".jsonl") {
+                    mains.insert(stem.to_string(), m);
+                    let path = e.path();
+                    if m >= since || self.files.contains_key(&path) {
+                        work.push(Work { file: path.clone(), session: path, len: meta.len(), mtime: m });
+                    }
+                }
+            }
+            for (name, dir_m) in folders {
+                let main_m = mains.get(&name).copied().unwrap_or(0);
+                let sdir = project.join(&name);
+                let session = project.join(format!("{name}.jsonl"));
+                // agents can work on for hours while the main transcript rests
+                let agents_m = self.sessions.get(session.as_path()).map_or(0, |s| s.changed_at);
+                let activity = dir_m.max(main_m).max(agents_m);
+                if activity < since && !self.session_dirs.contains_key(&sdir) {
+                    continue;
+                }
+                let fresh = t - activity <= FRESH_S;
+                let sd = self.session_dirs.entry(sdir.clone()).or_default();
+                let walk = !sd.walked || sd.dir_mtime != dir_m || fresh || all;
+                if walk {
+                    sd.walked = true;
+                    sd.dir_mtime = dir_m;
+                    for (file, mtime, len) in agent_files(&sdir) {
+                        if mtime >= since || self.files.contains_key(&file) {
+                            work.push(Work { file, session: session.clone(), len, mtime });
+                        }
+                    }
+                }
+            }
+        }
+        Some(work)
+    }
+
+    /// Reads what was added to the files of one session.
+    fn read_session(&mut self, group: &mut [Work], month: &str, stats: &mut ScanStats) -> ReadOutcome {
+        let known = |s: &Self, w: &Work| s.files.get(&w.file).map_or(0, |f| f.pos);
+        for w in group.iter_mut().filter(|w| w.len < known(self, w)) {
+            // a directory listing can lag behind a file that is being written: only the file itself knows
+            w.len = std::fs::metadata(&w.file).map_or(known(self, w), |m| m.len());
+        }
+        if group.iter().any(|w| w.len < known(self, w)) {
+            return ReadOutcome::Truncated;
+        }
+        if group.iter().all(|w| w.len == known(self, w)) {
+            return ReadOutcome::Unchanged;
+        }
+        // a sealed session is read again only when something new can really be read
+        let sealed = self.sessions.get(group[0].session.as_path()).is_some_and(|s| s.tally.is_none());
+        if sealed && !group.iter().any(|w| w.len != known(self, w) && std::fs::File::open(&w.file).is_ok()) {
+            self.lost = true;
+            return ReadOutcome::Unchanged;
+        }
+        let session: Arc<Path> = Arc::from(group[0].session.as_path());
+        let mut sum = match self.sessions.remove(&session) {
+            Some(s) if s.tally.is_none() => SessionSum { tally: Some(self.reopen(&session, &s, stats)), ..s },
+            Some(s) => s,
+            None => SessionSum::default(),
+        };
+        let tally = sum.tally.get_or_insert_default();
+        let mut check = MonthCheck { month, hour: i64::MIN, inside: false };
+        let mut outcome = ReadOutcome::Unchanged;
+        let with_month = self.with_month;
+        for w in group {
+            if w.len == known(self, w) {
+                continue;
+            }
+            let Ok(mut f) = std::fs::File::open(&w.file) else {
+                self.lost = true;
+                continue;
+            };
+            let fs = self.files.entry(w.file.clone()).or_insert_with(|| FileScan::new(session.clone()));
+            if f.seek(SeekFrom::Start(fs.pos)).is_err() {
+                continue;
+            }
+            // up to the end as it is now: the length from a listing can lag behind for hours when a program keeps the file open
+            let len = f.metadata().map_or(w.len, |m| m.len()).max(w.len);
+            let month_tally = &mut self.month;
+            let read = fs.read(&mut f, len - fs.pos, &w.file, |r| {
+                stats.records += 1;
+                tally.add(r);
+                if with_month && check.inside(r.time) {
+                    month_tally.add(r);
+                }
+            });
+            stats.bytes_read += read;
+            if read > 0 {
+                outcome = ReadOutcome::Read;
+            }
+            sum.changed_at = sum.changed_at.max(w.mtime);
+        }
+        self.sessions.insert(session, sum);
+        outcome
+    }
+
+    /// The tally of a sealed session that goes on: the part of its files counted so far is read again. When a file is
+    /// gone, the sealed sum stays as the base.
+    fn reopen(&self, session: &Arc<Path>, sum: &SessionSum, stats: &mut ScanStats) -> Tally {
+        let mut tally = Tally::default();
+        for (path, fs) in self.files.iter().filter(|(_, fs)| fs.session == *session && fs.pos > 0) {
+            let read = std::fs::File::open(path).map_or(0, |mut f| FileScan::new(session.clone()).read(&mut f, fs.pos, path, |r| tally.add(r)));
+            stats.bytes_read += read;
+            if read != fs.pos {
+                return Tally { sum: sum.sealed.clone(), ..Tally::default() };
+            }
+        }
+        tally
+    }
 }
 
 /// Counters for --benchmark.
@@ -439,36 +734,12 @@ pub struct CostScanner {
     pub stats: ScanStats,
 }
 
-fn unix_mtime(m: &std::fs::Metadata) -> i64 {
-    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0)
-}
-
-/// Agent transcripts below a session folder (subagents\**\agent-*.jsonl and workflows\**\agent-*.jsonl) with their
-/// change time and length, taken from the directory listing (no extra call per file).
-fn agent_files(session_dir: &Path) -> Vec<(PathBuf, i64, u64)> {
-    fn walk(d: &Path, v: &mut Vec<(PathBuf, i64, u64)>, depth: u32) {
-        if depth > 6 {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(d) else { return };
-        for e in rd.flatten() {
-            let Ok(meta) = e.metadata() else { continue };
-            if meta.is_dir() {
-                walk(&e.path(), v, depth + 1);
-            } else {
-                let n = e.file_name();
-                let n = n.to_string_lossy();
-                if n.starts_with("agent-") && n.ends_with(".jsonl") {
-                    v.push((e.path(), unix_mtime(&meta), meta.len()));
-                }
-            }
-        }
-    }
-    let mut v = Vec::new();
-    for sub in ["subagents", "workflows"] {
-        walk(&session_dir.join(sub), &mut v, 0);
-    }
-    v
+/// A transcript to look at: the file, its session, its length and change time.
+struct Work {
+    file: PathBuf,
+    session: PathBuf,
+    len: u64,
+    mtime: i64,
 }
 
 /// Whether a record time falls into the month (cached per hour: local_time asks Windows).
@@ -496,8 +767,14 @@ enum ReadOutcome {
 }
 
 impl CostScanner {
-    /// One round over the account folders at time `t`. Returns true when a sum changed (or an account came or went).
+    /// `scan_accounts` with the monthly sum of every account.
     pub fn scan(&mut self, dirs: &[PathBuf], t: i64) -> bool {
+        self.scan_accounts(&dirs.iter().map(|d| (d.clone(), true)).collect::<Vec<_>>(), t)
+    }
+
+    /// One round over the account folders (and whether the monthly sum is wanted) at time `t`. Returns true when a sum
+    /// changed (or an account came or went).
+    pub fn scan_accounts(&mut self, dirs: &[(PathBuf, bool)], t: i64) -> bool {
         let now = local_time(t);
         let month = month_key(now);
         let mut changed = false;
@@ -507,21 +784,22 @@ impl CostScanner {
             changed = true;
         }
         let before = self.accounts.len();
-        self.accounts.retain(|d, _| dirs.contains(d));
+        self.accounts.retain(|d, a| dirs.iter().any(|(x, month)| x == d && *month == a.with_month));
         changed |= self.accounts.len() != before;
         // files changed since a day before the local month start (DST margin) or within the listed session days
         let into_month = (now.day as i64 - 1) * 86400 + now.h as i64 * 3600 + now.m as i64 * 60 + now.s as i64;
         let since = (t - into_month - 86400).min(t - (SESSION_DAYS + 1) * 86400);
-        for d in dirs {
+        for (d, with_month) in dirs {
+            let empty = || AccountScan { with_month: *with_month, ..Default::default() };
             if !self.accounts.contains_key(d) {
-                self.accounts.insert(d.clone(), AccountScan::default());
+                self.accounts.insert(d.clone(), empty());
                 changed = true;
             }
             let mut stats = self.stats;
             let mut outcome = Self::scan_account(self.accounts.get_mut(d).unwrap(), d, t, since, &self.month, &mut stats);
             if matches!(outcome, ReadOutcome::Truncated) {
                 // a transcript got shorter: count the account again from zero
-                self.accounts.insert(d.clone(), AccountScan::default());
+                self.accounts.insert(d.clone(), empty());
                 outcome = Self::scan_account(self.accounts.get_mut(d).unwrap(), d, t, since, &self.month, &mut stats);
                 changed = true;
             }
@@ -533,102 +811,39 @@ impl CostScanner {
     }
 
     fn scan_account(acc: &mut AccountScan, dir: &Path, t: i64, since: i64, month: &str, stats: &mut ScanStats) -> ReadOutcome {
-        let Ok(projects) = std::fs::read_dir(dir.join("projects")) else { return ReadOutcome::Unchanged };
-        // (file, its session, length)
-        let mut work: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
-        for p in projects.flatten() {
-            if !p.file_type().map(|f| f.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let project = p.path();
-            // a project without a change within FRESH_S is listed only every COLD_LIST_S (a new session there shows its
-            // cost at most that much later; from then on the project is fresh)
-            let state = acc.projects.entry(project.clone()).or_insert((0, None));
-            if t - state.0 > FRESH_S && state.1.is_some_and(|l| (0..COLD_LIST_S).contains(&(t - l))) {
-                continue;
-            }
-            state.1 = Some(t);
-            let Ok(entries) = std::fs::read_dir(&project) else { continue };
-            // name without extension to (mtime, length) of the main transcripts; session folders with their mtime
-            let mut mains: HashMap<String, i64> = HashMap::new();
-            let mut folders: Vec<(String, i64)> = Vec::new();
-            for e in entries.flatten() {
-                // Windows gives the metadata from the directory listing without another call
-                let Ok(meta) = e.metadata() else { continue };
-                let name = e.file_name().to_string_lossy().into_owned();
-                let m = unix_mtime(&meta);
-                state.0 = state.0.max(m);
-                if meta.is_dir() {
-                    folders.push((name, m));
-                } else if let Some(stem) = name.strip_suffix(".jsonl") {
-                    mains.insert(stem.to_string(), m);
-                    let path = e.path();
-                    if m >= since || acc.files.contains_key(&path) {
-                        work.push((path.clone(), path, meta.len()));
-                    }
-                }
-            }
-            for (name, dir_m) in folders {
-                let main_m = mains.get(&name).copied().unwrap_or(0);
-                let activity = dir_m.max(main_m);
-                let sdir = project.join(&name);
-                if activity < since && !acc.session_dirs.contains_key(&sdir) {
-                    continue;
-                }
-                let fresh = t - activity <= FRESH_S;
-                let sd = acc.session_dirs.entry(sdir.clone()).or_default();
-                let walk = !sd.walked || sd.dir_mtime != dir_m || fresh;
-                if walk {
-                    sd.walked = true;
-                    sd.dir_mtime = dir_m;
-                    let session = project.join(format!("{name}.jsonl"));
-                    for (a, m, len) in agent_files(&sdir) {
-                        if m >= since || acc.files.contains_key(&a) {
-                            work.push((a, session.clone(), len));
-                        }
-                    }
-                }
-            }
+        let root = dir.join("projects");
+        let due = acc.listed_at.is_none_or(|l| !(0..COLD_LIST_S).contains(&(t - l)));
+        if due {
+            acc.watch.check_place();
         }
+        let mut work = acc.changed_files(dir, &root, t, since);
+        if due || acc.lost {
+            let Some(all) = acc.list(&root, t, since) else {
+                acc.lost = true;
+                return ReadOutcome::Unchanged;
+            };
+            // what was reported stays: the listing leaves out the folders of sessions that rest
+            let reported: HashSet<PathBuf> = work.iter().map(|w| w.file.clone()).collect();
+            work.extend(all.into_iter().filter(|w| !reported.contains(&w.file)));
+            if !acc.with_month {
+                // whole sessions: one that still goes on also needs its older agent transcripts
+                let recent = t - (SESSION_DAYS + 1) * 86400;
+                let shown: HashSet<PathBuf> = work.iter().filter(|w| w.mtime >= recent).map(|w| w.session.clone()).collect();
+                work.retain(|w| shown.contains(&w.session));
+            }
+            acc.sessions.values_mut().for_each(|s| s.seal_if_idle(t));
+        }
+        // the files of one session after another: only one of the old sessions is in memory at a time
+        work.sort_unstable_by(|a, b| a.session.cmp(&b.session).then_with(|| a.file.cmp(&b.file)));
         let mut outcome = ReadOutcome::Unchanged;
-        let AccountScan { files, month: month_tally, sessions, .. } = acc;
-        let mut check = MonthCheck { month, hour: i64::MIN, inside: false };
-        for (path, session, len) in work {
-            let fs = files.entry(path.clone()).or_insert_with(|| FileScan::new(session, path.to_string_lossy().into_owned()));
-            if len == fs.pos {
-                continue;
+        for group in work.chunk_by_mut(|a, b| a.session == b.session) {
+            match acc.read_session(group, month, stats) {
+                ReadOutcome::Unchanged => {}
+                ReadOutcome::Read => outcome = ReadOutcome::Read,
+                ReadOutcome::Truncated => return ReadOutcome::Truncated,
             }
-            if len < fs.pos {
-                return ReadOutcome::Truncated;
-            }
-            let Ok(mut f) = std::fs::File::open(&path) else { continue };
-            if f.seek(SeekFrom::Start(fs.pos)).is_err() {
-                continue;
-            }
-            let tally = sessions.entry(fs.session.clone()).or_default();
-            let mut remaining = len - fs.pos;
-            let mut buf = vec![0u8; (remaining as usize).min(READ_CHUNK)];
-            while remaining > 0 {
-                let want = (remaining as usize).min(buf.len());
-                let n = match f.read(&mut buf[..want]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                remaining -= n as u64;
-                fs.pos += n as u64;
-                stats.bytes_read += n as u64;
-                outcome = ReadOutcome::Read;
-                fs.feed(&buf[..n], crate::data::MAX_PARTIAL_LINE, |bytes, name| {
-                    for line in bytes.split(|&b| b == b'\n') {
-                        if let Some(r) = parse_record(line, name) {
-                            stats.records += 1;
-                            tally.add(&r);
-                            if check.inside(r.time) {
-                                month_tally.add(&r);
-                            }
-                        }
-                    }
-                });
+            if let Some(s) = acc.sessions.get_mut(group[0].session.as_path()) {
+                s.seal_if_idle(t);
             }
         }
         outcome
@@ -640,7 +855,11 @@ impl CostScanner {
             .map(|(d, a)| {
                 (
                     d.clone(),
-                    AccountCosts { month: a.month.summary().clone(), sessions: a.sessions.iter().map(|(p, t)| (p.clone(), t.summary().clone())).collect() },
+                    AccountCosts {
+                        month: a.month.summary().clone(),
+                        month_counted: a.with_month,
+                        sessions: a.sessions.iter().map(|(p, t)| (p.to_path_buf(), t.summary().clone())).collect(),
+                    },
                 )
             })
             .collect()
@@ -654,7 +873,7 @@ pub const SCAN_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct WorkerState {
-    dirs: Vec<PathBuf>,
+    dirs: Vec<(PathBuf, bool)>,
     /// Incremented when the account folders change; `done` is the generation of the last published report.
     generation: u64,
     done: u64,
@@ -686,7 +905,7 @@ impl CostWorker {
                 }
                 (g.dirs.clone(), g.generation)
             };
-            let changed = scanner.scan(&dirs, crate::data::now());
+            let changed = scanner.scan_accounts(&dirs, crate::data::now());
             let mut g = s.0.lock().unwrap_or_else(|e| e.into_inner());
             if g.quit {
                 return;
@@ -707,8 +926,8 @@ impl CostWorker {
         }
     }
 
-    /// Account folders to count; a change starts a round at once.
-    pub fn set_accounts(&self, dirs: &[PathBuf]) {
+    /// Account folders to count, each with whether its monthly sum is shown; a change starts a round at once.
+    pub fn set_accounts(&self, dirs: &[(PathBuf, bool)]) {
         let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         if g.dirs != dirs {
             g.dirs = dirs.to_vec();
@@ -826,6 +1045,7 @@ pub fn tokens_detail(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     const FIXTURE: &str = include_str!("../tests/fixtures/costs.jsonl");
 
@@ -835,11 +1055,10 @@ mod tests {
 
     #[test]
     fn oversized_partial_line_is_dropped() {
-        let mut fs = FileScan::new(PathBuf::from("s.jsonl"), "s.jsonl".into());
+        let mut fs = FileScan::new(Arc::from(Path::new("s.jsonl")));
         let feed = |fs: &mut FileScan, b: &[u8]| {
             let mut lines = Vec::new();
-            fs.feed(b, 8, |bytes, name| {
-                assert_eq!(name, "s.jsonl");
+            fs.feed(b, 8, |bytes| {
                 lines.extend(bytes.split(|&b| b == b'\n').map(|l| String::from_utf8_lossy(l).into_owned()));
             });
             lines
@@ -1001,9 +1220,12 @@ mod tests {
             write!(f, "{}\n{}", line("m2", "r2", "2026-12-10T10:05:00Z", 120), &half[..40]).unwrap();
         }
         set_mtime(&main, recent + 60);
-        // a project without a fresh change is listed again only after COLD_LIST_S
-        assert!(!sc.scan(&dirs, t + 10));
-        assert!(sc.scan(&dirs, t + 100));
+        // the watch reports it: no waiting for the next listing after COLD_LIST_S
+        let start = Instant::now();
+        while !sc.scan(&dirs, t + 10) {
+            assert!(start.elapsed() < Duration::from_secs(10), "the appended line was not noticed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let acc = &sc.report()[&account];
         assert_eq!(acc.month.usage.output, 50 + 120);
         assert_eq!(acc.month.requests, 2);
@@ -1027,6 +1249,236 @@ mod tests {
         assert!(sc.scan(&dirs, january));
         let acc = &sc.report()[&account];
         assert_eq!(acc.month.requests, 0);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_big_tally_counts_like_a_plain_map() {
+        // pseudo-random requests of a few models, many of them again with another output, input and cache
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-x-unpriced"];
+        let mut tally = Tally::default();
+        let mut plain: HashMap<u64, Record> = HashMap::new();
+        for _ in 0..40_000 {
+            let r = Record {
+                key: Some(next(9_000).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                model: models[next(3) as usize].into(),
+                time: 0,
+                usage: Usage { input: next(50), output: next(900), cache_write_5m: next(5000), cache_write_1h: next(5000), cache_read: next(90_000) },
+                fast: next(9) == 0,
+                geo_us: next(9) == 0,
+            };
+            tally.add(&r);
+            let old = plain.entry(r.key.unwrap()).or_insert_with(|| r.clone());
+            if r.usage.output > old.usage.output {
+                *old = r;
+            }
+        }
+        assert!(tally.kept.len() > 8_000 && tally.kept.is_sorted_by_key(|p| p.key));
+        assert_eq!(std::mem::size_of::<Packed>(), 30);
+        let (mut usage, mut usd) = (Usage::default(), 0.0);
+        for r in plain.values() {
+            usage.add(&r.usage);
+            usd += pricing::cost_usd(&r.model, &r.usage, r.fast, r.geo_us).unwrap_or(0.0);
+        }
+        let s = tally.summary();
+        assert_eq!((s.usage, s.requests), (usage, plain.len() as u64));
+        assert!((s.usd - usd).abs() < 1e-6, "{} {usd}", s.usd);
+    }
+
+    #[test]
+    fn a_sealed_session_goes_on_with_the_right_sum() {
+        let home = temp_dir("seal");
+        let account = home.join(".claude");
+        let project = account.join("projects").join("C--work-demo");
+        let agents = project.join("s1").join("subagents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let (main, agent, gone) = (project.join("s1.jsonl"), agents.join("agent-a.jsonl"), agents.join("agent-b.jsonl"));
+        let l = |id: &str, output: u64| line(id, "r", "2026-12-10T10:00:00Z", output);
+        std::fs::write(&main, format!("{}\n{}\n", l("m1", 10), &l("m2", 20)[..50])).unwrap();
+        std::fs::write(&agent, format!("{}\n{}\n", l("m1", 10), l("m3", 300))).unwrap();
+        std::fs::write(&gone, format!("{}\n", l("m4", 4000))).unwrap();
+        let day = unix_from_iso("2026-12-10T12:00:00Z").unwrap();
+        for p in [&main, &agent, &gone] {
+            set_mtime(p, day);
+        }
+        let dirs = vec![account.clone()];
+        let sum = |sc: &CostScanner| {
+            let r = &sc.report()[&account];
+            assert_eq!(r.sessions[&main].usage, r.month.usage, "one session: its sum is the month");
+            (r.month.usage.output, r.month.requests)
+        };
+        let append = |p: &Path, text: &str, time: i64| {
+            use std::io::Write;
+            writeln!(std::fs::File::options().append(true).open(p).unwrap(), "{text}").unwrap();
+            set_mtime(p, time);
+        };
+        let is_sealed = |sc: &CostScanner| sc.accounts[&account].sessions[main.as_path()].tally.is_none();
+        let mut sc = CostScanner::default();
+        sc.scan(&dirs, day + 60);
+        assert_eq!(sum(&sc), (4310, 3));
+        assert!(!is_sealed(&sc));
+        // two days later: only the sum is kept
+        sc.scan(&dirs, day + 2 * 86400);
+        assert!(is_sealed(&sc));
+        assert_eq!(sum(&sc), (4310, 3));
+        // it goes on: a request known from the agent file (once more, with a larger output) and a new one
+        let t = day + 2 * 86400 + 100;
+        append(&main, &l("m3", 500), t);
+        append(&main, &l("m5", 7), t);
+        sc.scan(&dirs, t);
+        assert!(!is_sealed(&sc));
+        assert_eq!(sum(&sc), (4310 + 200 + 7, 4));
+        // sealed again, and one of its files is gone: the sum so far stays
+        sc.scan(&dirs, t + 2 * 86400);
+        assert!(is_sealed(&sc));
+        std::fs::remove_file(&gone).unwrap();
+        append(&main, &l("m6", 1), t + 2 * 86400);
+        sc.scan(&dirs, t + 2 * 86400 + 100);
+        assert_eq!(sum(&sc), (4518, 5));
+        drop(sc);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn without_the_month_only_recent_sessions_are_read() {
+        let home = temp_dir("no-month");
+        let account = home.join(".claude");
+        let project = account.join("projects").join("C--work-demo");
+        let agents = project.join("s1").join("subagents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let t = unix_from_iso("2026-12-20T12:00:00Z").unwrap();
+        // s1 goes on today, one of its agents ended nine days ago; s2 ended nine days ago
+        let (s1, agent, s2) = (project.join("s1.jsonl"), agents.join("agent-a.jsonl"), project.join("s2.jsonl"));
+        let agent2 = project.join("s2").join("subagents").join("agent-b.jsonl");
+        std::fs::create_dir_all(agent2.parent().unwrap()).unwrap();
+        let old = t - 9 * 86400;
+        for (p, id, output, time) in [(&s1, "m1", 1, t - 60), (&agent, "m2", 20, old), (&s2, "m3", 100, old), (&agent2, "m5", 200, old)] {
+            std::fs::write(p, format!("{}\n", line(id, "r", "2026-12-11T10:00:00Z", output))).unwrap();
+            set_mtime(p, time);
+        }
+        let mut sc = CostScanner::default();
+        let off = [(account.clone(), false)];
+        assert!(sc.scan_accounts(&off, t));
+        let r = &sc.report()[&account];
+        assert!(!r.month_counted && r.month.requests == 0);
+        assert_eq!(r.sessions[&s1].usage.output, 21, "the whole session, also its older agent");
+        assert!(!r.sessions.contains_key(&s2));
+        // the month is shown again: everything is counted; and off again
+        assert!(sc.scan_accounts(&[(account.clone(), true)], t));
+        let r = &sc.report()[&account];
+        assert!(r.month_counted);
+        assert_eq!((r.month.usage.output, r.sessions[&s1].usage.output, r.sessions[&s2].usage.output), (321, 21, 300));
+        assert!(sc.scan_accounts(&off, t));
+        assert!(!sc.scan_accounts(&off, t));
+        // the old session goes on: the first reading has all of it, also its older agent
+        {
+            use std::io::Write;
+            writeln!(std::fs::File::options().append(true).open(&s2).unwrap(), "{}", line("m4", "r", "2026-12-20T10:00:00Z", 4000)).unwrap();
+        }
+        let start = Instant::now();
+        while !sc.scan_accounts(&off, t + 10) {
+            assert!(start.elapsed() < Duration::from_secs(10), "the appended line was not noticed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sc.report()[&account].sessions[&s2].usage.output, 4300);
+        drop(sc);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn agents_go_on_while_the_main_transcript_rests() {
+        let home = temp_dir("rest");
+        let account = home.join(".claude");
+        let project = account.join("projects").join("C--work-demo");
+        let agents = project.join("s1").join("subagents").join("workflows").join("wf_1");
+        std::fs::create_dir_all(&agents).unwrap();
+        let t = unix_from_iso("2026-12-20T12:00:00Z").unwrap();
+        let (main, agent) = (project.join("s1.jsonl"), agents.join("agent-a.jsonl"));
+        let l = |id: &str, output: u64| line(id, "r", "2026-12-20T10:00:00Z", output);
+        std::fs::write(&main, format!("{}\n", l("m1", 1))).unwrap();
+        std::fs::write(&agent, format!("{}\n", l("m2", 20))).unwrap();
+        set_mtime(&agent, t - 10);
+        // the main transcript and the session folder changed for the last time five hours ago
+        for p in [&main, &project.join("s1")] {
+            set_mtime(p, t - 5 * 3600);
+        }
+        let dirs = vec![account.clone()];
+        let mut sc = CostScanner::default();
+        sc.scan(&dirs, t);
+        assert_eq!(sc.report()[&account].month.usage.output, 21);
+        // the watch missed this line: the next listing finds it
+        {
+            use std::io::Write;
+            writeln!(std::fs::File::options().append(true).open(&agent).unwrap(), "{}", l("m3", 300)).unwrap();
+        }
+        set_mtime(&agent, t + 30);
+        std::thread::sleep(Duration::from_millis(100));
+        while !matches!(sc.accounts.get_mut(&account).unwrap().watch.poll(&account, t), Changes::Known(v) if v.is_empty()) {}
+        sc.scan(&dirs, t + 61);
+        assert_eq!(sc.report()[&account].month.usage.output, 321);
+        drop(sc);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_flood_of_changes_hides_no_agent_of_a_resting_session() {
+        let home = temp_dir("flood");
+        let account = home.join(".claude");
+        let project = account.join("projects").join("C--work-demo");
+        let (main, agent) = (project.join("s1.jsonl"), project.join("s1").join("subagents").join("agent-a.jsonl"));
+        std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        let t = unix_from_iso("2026-12-20T12:00:00Z").unwrap();
+        for (p, id, output) in [(&main, "m1", 1), (&agent, "m2", 20)] {
+            std::fs::write(p, format!("{}\n", line(id, "r", "2026-12-20T05:00:00Z", output))).unwrap();
+            set_mtime(p, t - 5 * 3600);
+        }
+        for p in [agent.parent().unwrap(), &project.join("s1"), &project] {
+            set_mtime(p, t - 5 * 3600);
+        }
+        let dirs = vec![account.clone()];
+        let mut sc = CostScanner::default();
+        sc.scan(&dirs, t);
+        // more changes than the watch has room for, and among them one line of an agent that rested for hours
+        let junk = account.join("debug");
+        std::fs::create_dir_all(&junk).unwrap();
+        for i in 0..1500 {
+            std::fs::write(junk.join(format!("a rather long file name so that the buffer fills up quickly {i}.txt")), "").unwrap();
+        }
+        {
+            use std::io::Write;
+            writeln!(std::fs::File::options().append(true).open(&agent).unwrap(), "{}", line("m3", "r", "2026-12-20T12:00:00Z", 300)).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        for k in 1..=13 {
+            sc.scan(&dirs, t + 5 * k);
+        }
+        assert_eq!(sc.report()[&account].month.usage.output, 321);
+        drop(sc);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_listing_that_lags_behind_does_not_start_the_count_again() {
+        let home = temp_dir("lag");
+        let main = home.join("s1.jsonl");
+        std::fs::write(&main, format!("{}\n{}\n", line("m1", "r", "2026-12-10T10:00:00Z", 1), line("m2", "r", "2026-12-10T10:00:00Z", 2))).unwrap();
+        let len = std::fs::metadata(&main).unwrap().len();
+        let mut acc = AccountScan::default();
+        let mut stats = ScanStats::default();
+        let mut read = |len: u64| acc.read_session(&mut [Work { file: main.clone(), session: main.clone(), len, mtime: 1 }], "2026-12", &mut stats);
+        // the first reading goes to the real end, whatever the listing said
+        assert!(matches!(read(len - 10), ReadOutcome::Read));
+        assert!(matches!(read(len), ReadOutcome::Unchanged));
+        // the directory still says the length before the last line, the file itself is as long as before
+        assert!(matches!(read(len - 10), ReadOutcome::Unchanged));
+        // it really got shorter
+        std::fs::write(&main, "").unwrap();
+        assert!(matches!(read(0), ReadOutcome::Truncated));
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -4,7 +4,8 @@
 pub use crate::accounts::Account;
 use crate::i18n::{self, Key, Lang};
 use crate::json::{parse, J};
-use std::collections::HashMap;
+use crate::watch::{classify, Change, Changes, Item, Watch};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,9 +55,9 @@ pub fn set_now(t: i64) -> bool {
     CLOCK.set(t)
 }
 
-fn mtime(p: &Path) -> Option<i64> {
-    let m = std::fs::metadata(p).ok()?.modified().ok()?;
-    Some(m.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64)
+/// Change time in Unix seconds (0 when there is none).
+pub fn unix_mtime(m: &std::fs::Metadata) -> i64 {
+    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 fn days_from_epoch(r: i64, m: i64, d: i64) -> i64 {
@@ -620,11 +621,16 @@ pub struct LineReader {
     rest: Vec<u8>,
     /// An unfinished line grew over MAX_PARTIAL_LINE and was dropped: skip up to its newline.
     skip: bool,
+    /// The last read failed though the file is there (another program held it): read again even without a new change.
+    pub failed: bool,
 }
 
 pub const MAX_FIRST_READ: u64 = 24 * 1024 * 1024;
 /// Longest unfinished last line kept in memory (a damaged file without newlines must not fill the memory).
 pub const MAX_PARTIAL_LINE: usize = 64 * 1024 * 1024;
+
+/// Unused memory a reader may keep between two rounds.
+const MAX_KEPT_ROOM: usize = 64 * 1024;
 
 impl LineReader {
     /// Appends new bytes and returns whole lines.
@@ -653,6 +659,10 @@ impl LineReader {
         };
         let whole: Vec<u8> = self.rest.drain(..=last).collect();
         self.drop_if_over(cap);
+        // the first read can be 24 MB, and every open transcript keeps its reader
+        if self.rest.capacity() > 2 * self.rest.len() + MAX_KEPT_ROOM {
+            self.rest.shrink_to_fit();
+        }
         let mut out = Vec::new();
         let mut from = 0usize;
         for (i, &b) in whole.iter().enumerate() {
@@ -684,11 +694,21 @@ impl LineReader {
     /// Like `read`, but also gives each line's byte position in the file (a thumbnail remembers it instead of the base64).
     pub fn read_with_pos(&mut self, path: &Path) -> (bool, Vec<(u64, String)>) {
         // length first (cheap); the file is opened only when it changed
-        let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return (false, Vec::new()) };
+        let len = match std::fs::metadata(path) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                self.failed = e.kind() != std::io::ErrorKind::NotFound;
+                return (false, Vec::new());
+            }
+        };
+        self.failed = false;
         if len == self.pos {
             return (false, Vec::new());
         }
-        let Ok(mut f) = std::fs::File::open(path) else { return (false, Vec::new()) };
+        let Ok(mut f) = std::fs::File::open(path) else {
+            self.failed = true;
+            return (false, Vec::new());
+        };
         let mut truncated = false;
         if len < self.pos {
             truncated = true;
@@ -766,31 +786,36 @@ pub fn running_at(last_change: i64, t: i64) -> bool {
 
 /// Agent transcripts of a session: <id>\subagents\**\agent-*.jsonl and <id>\workflows\**\agent-*.jsonl.
 pub fn agent_transcripts(session: &Path) -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    let dir = session.with_extension("");
-    fn walk(d: &Path, v: &mut Vec<PathBuf>, depth: u32) {
+    let mut v: Vec<PathBuf> = agent_files(&session.with_extension("")).into_iter().map(|(p, _, _)| p).collect();
+    v.sort();
+    v
+}
+
+/// Agent transcripts below a session folder with their change time and length, taken from the directory listing: asking
+/// each file for them would open it, which costs far more.
+pub fn agent_files(session_dir: &Path) -> Vec<(PathBuf, i64, u64)> {
+    fn walk(d: &Path, v: &mut Vec<(PathBuf, i64, u64)>, depth: u32) {
         if depth > 6 {
             return;
         }
         let Ok(rd) = std::fs::read_dir(d) else { return };
         for e in rd.flatten() {
-            let p = e.path();
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() {
-                walk(&p, v, depth + 1);
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                walk(&e.path(), v, depth + 1);
             } else {
-                let m = e.file_name().to_string_lossy().to_string();
-                if m.starts_with("agent-") && m.ends_with(".jsonl") {
-                    v.push(p);
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                if n.starts_with("agent-") && n.ends_with(".jsonl") {
+                    v.push((e.path(), unix_mtime(&meta), meta.len()));
                 }
             }
         }
     }
+    let mut v = Vec::new();
     for sub in ["subagents", "workflows"] {
-        walk(&dir.join(sub), &mut v, 0);
+        walk(&session_dir.join(sub), &mut v, 0);
     }
-    v.sort();
-    v.dedup();
     v
 }
 
@@ -856,39 +881,249 @@ pub fn title_is_provisional(title: &Option<String>, len: u64) -> bool {
     }
 }
 
-/// Scanner memory: title and start are read from the file only once.
+/// Scanner memory: title and start are read from the file only once, the folders are listed only now and then.
 #[derive(Default)]
 pub struct Scanner {
     headers: HashMap<PathBuf, (Option<String>, Option<i64>, u64, i64)>,
     agents: HashMap<PathBuf, SessionAgents>,
+    folders: HashMap<PathBuf, Folder>,
+    changed: Changed,
     title_pattern: Option<String>,
 }
 
-/// Memory of one session's agent transcripts: the tree is walked only now and then, change times are read according to the session's age.
+/// Transcripts that changed since the previous round.
 #[derive(Default)]
-struct SessionAgents {
-    files: Vec<PathBuf>,
-    end: i64,
-    walked_at: i64,
-    read_at: i64,
+struct Changed {
+    files: HashSet<PathBuf>,
+    /// Account folders where anything may have changed.
+    unknown: Vec<PathBuf>,
 }
 
-/// Fresh session (changed within the last hour): look for agents every 5 s and read their times every 2 s (running = changed within 90 s).
+/// Memory of one session's agent transcripts with their change times.
+#[derive(Default)]
+struct SessionAgents {
+    files: BTreeMap<PathBuf, i64>,
+    end: i64,
+    /// None: the folders have to be walked (again).
+    walked_at: Option<i64>,
+}
+
+/// Fresh session: changed within the last hour.
 const FRESH_S: i64 = 3600;
+/// With a watch the folders are still listed this often, in case it missed something: the projects and the agents of
+/// fresh sessions, the agents of the others.
+const LIST_S: i64 = 60;
+const LIST_IDLE_S: i64 = 600;
+/// Without a watch (a network folder) the projects are listed every round, the agents this often.
+const WALK_S: i64 = 5;
+const WALK_IDLE_S: i64 = 120;
+/// Listings after lost changes are at least this far apart. As often the main transcript and the newest agent of a fresh
+/// session are asked themselves: Windows may not report writes of a program that keeps its file open.
+const LOST_S: i64 = 5;
 
 impl SessionAgents {
-    fn refresh(&mut self, session: &Path, session_mtime: i64, t: i64) {
+    fn refresh(&mut self, session: &Path, session_mtime: i64, t: i64, watched: bool) {
         let fresh = t - session_mtime.max(self.end) <= FRESH_S;
-        let (walk_s, read_s) = if fresh { (5, 2) } else { (120, 60) };
-        let is_new = self.walked_at == 0;
-        if is_new || t - self.walked_at >= walk_s {
-            self.files = agent_transcripts(session);
-            self.walked_at = t;
+        let every = match (watched, fresh) {
+            (true, true) => LIST_S,
+            (true, false) => LIST_IDLE_S,
+            (false, true) => WALK_S,
+            (false, false) => WALK_IDLE_S,
+        };
+        if self.walked_at.is_none_or(|l| !(0..every).contains(&(t - l))) {
+            let before = std::mem::take(&mut self.files);
+            self.files = agent_files(&session.with_extension(""))
+                .into_iter()
+                .map(|(p, m, _)| {
+                    let m = if before.get(&p).is_some_and(|b| *b > m) { std::fs::metadata(&p).map_or(m, |x| unix_mtime(&x)) } else { m };
+                    (p, m)
+                })
+                .collect();
+            self.walked_at = Some(t);
+            self.set_end();
         }
-        if is_new || t - self.read_at >= read_s {
-            self.end = self.files.iter().filter_map(|a| mtime(a)).max().unwrap_or(0);
-            self.read_at = t;
+    }
+
+    fn set_end(&mut self) {
+        self.end = self.files.values().copied().max().unwrap_or(0);
+    }
+}
+
+/// What is known of one account folder: its main transcripts of the last days, kept up to date by a watch.
+#[derive(Default)]
+struct Folder {
+    watch: Watch,
+    listed_at: Option<i64>,
+    /// Changes were lost since the last listing.
+    lost: bool,
+    /// The watch could not say what changed: the agents of sessions that rest have to be looked up again too, for all of
+    /// them together at most every LIST_S.
+    missed: bool,
+    walked_all_at: i64,
+    asked_at: i64,
+    /// Listed project folders (one without a new file for 14 days is left out).
+    projects: HashSet<PathBuf>,
+    /// Main transcript to its change time and length.
+    mains: BTreeMap<PathBuf, (i64, u64)>,
+}
+
+impl Folder {
+    fn update(&mut self, account: &Path, t: i64, agents: &mut HashMap<PathBuf, SessionAgents>, changed: &mut Changed) {
+        let root = account.join("projects");
+        let mut lost = false;
+        let listing_due = |s: &Self| s.listed_at.is_none_or(|l| !(0..LIST_S).contains(&(t - l)));
+        if listing_due(self) {
+            self.watch.check_place();
         }
+        match self.watch.poll(account, t) {
+            Changes::Known(v) => {
+                for c in v {
+                    lost |= !self.apply(&root, &c, t, agents, changed);
+                }
+            }
+            Changes::Unknown => {
+                lost = true;
+                self.missed = true;
+            }
+        }
+        self.lost |= lost;
+        let watched = self.watch.is_on();
+        let gap = if watched { LOST_S } else { 1 };
+        let due = listing_due(self) || (self.lost && self.listed_at.is_none_or(|l| t - l >= gap));
+        if due {
+            let all = self.missed && watched && !(0..LIST_S).contains(&(t - self.walked_all_at));
+            if all {
+                self.missed = false;
+                self.walked_all_at = t;
+            }
+            if (self.lost || all) && watched {
+                // the agents may have changed too, first of all those of fresh sessions
+                for (p, a) in agents.iter_mut().filter(|(p, _)| p.starts_with(account)) {
+                    if all || t - self.mains.get(p).map_or(0, |x| x.0).max(a.end) <= FRESH_S {
+                        a.walked_at = None;
+                    }
+                }
+            }
+            self.listed_at = Some(t);
+            self.lost = !self.list(&root, t);
+        }
+        if lost || due {
+            changed.unknown.push(account.to_path_buf());
+        }
+        if watched && !(0..LOST_S).contains(&(t - self.asked_at)) {
+            self.asked_at = t;
+            self.ask_fresh(t, agents, changed);
+        }
+    }
+
+    /// Asks the main transcript and the newest agent of every fresh session whether they changed without a report.
+    fn ask_fresh(&mut self, t: i64, agents: &mut HashMap<PathBuf, SessionAgents>, changed: &mut Changed) {
+        for (path, known) in self.mains.iter_mut() {
+            let mut agents = agents.get_mut(path);
+            if t - agents.as_ref().map_or(0, |a| a.end).max(known.0) > FRESH_S {
+                continue;
+            }
+            if let Some(now) = std::fs::metadata(path).ok().map(|m| (unix_mtime(&m), m.len())).filter(|now| now != known) {
+                *known = now;
+                changed.files.insert(path.clone());
+            }
+            let Some(a) = agents.as_mut() else { continue };
+            let Some((file, known)) = a.files.iter_mut().max_by_key(|(_, m)| **m) else { continue };
+            if let Some(now) = std::fs::metadata(file).ok().map(|m| unix_mtime(&m)).filter(|now| now != known) {
+                *known = now;
+                changed.files.insert(file.clone());
+                a.set_end();
+            }
+        }
+    }
+
+    /// Lists every project; false when a folder could not be read (it is tried again soon).
+    fn list(&mut self, root: &Path, t: i64) -> bool {
+        self.projects.clear();
+        let before = std::mem::take(&mut self.mains);
+        let Ok(rd) = std::fs::read_dir(root) else { return !root.exists() };
+        let mut ok = true;
+        for p in rd.flatten() {
+            if p.file_type().is_ok_and(|f| f.is_dir()) {
+                ok &= self.list_project(&p.path(), p.metadata().map_or(t, |m| unix_mtime(&m)), t);
+            }
+        }
+        // a listing can lag behind a file that is being written: only the file itself knows
+        for (p, known) in self.mains.iter_mut() {
+            if before.get(p).is_some_and(|b| b.0 > known.0) {
+                if let Ok(m) = std::fs::metadata(p) {
+                    *known = (unix_mtime(&m), m.len());
+                }
+            }
+        }
+        ok
+    }
+
+    fn list_project(&mut self, project: &Path, dir_mtime: i64, t: i64) -> bool {
+        // a project folder where no new file appeared for 14 days holds no session from the last 7 days (sessions do not run for weeks)
+        if t - dir_mtime > 2 * ACTIVE_DAYS * 86400 {
+            return true;
+        }
+        let Ok(files) = std::fs::read_dir(project) else { return !project.exists() };
+        self.projects.insert(project.to_path_buf());
+        for s in files.flatten() {
+            let path = s.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            // time and length from the directory entry (Windows gives them without another call)
+            if let Ok(m) = s.metadata() {
+                self.keep(path, &m, t);
+            }
+        }
+        true
+    }
+
+    fn keep(&mut self, path: PathBuf, m: &std::fs::Metadata, t: i64) {
+        if m.is_file() && t - unix_mtime(m) <= ACTIVE_DAYS * 86400 {
+            self.mains.insert(path, (unix_mtime(m), m.len()));
+        }
+    }
+
+    /// Takes over one change; false when only a new listing can tell what it means.
+    fn apply(&mut self, root: &Path, c: &Change, t: i64, agents: &mut HashMap<PathBuf, SessionAgents>, changed: &mut Changed) -> bool {
+        match classify(root, c) {
+            Item::Main(p) => {
+                let project = p.parent().unwrap_or(root).to_path_buf();
+                if !self.projects.contains(&project) {
+                    // a new session in a project left out so far (or the project under a short name)
+                    return !c.entry || (!project.to_string_lossy().contains('~') && self.list_project(&project, t, t));
+                }
+                match std::fs::metadata(&p) {
+                    Ok(m) => self.keep(p.clone(), &m, t),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        self.mains.remove(&p);
+                    }
+                    // held by another program for a moment: the next listing asks again
+                    Err(_) => return false,
+                }
+                changed.files.insert(p);
+            }
+            Item::Agent { file, session } => {
+                if let Some(a) = agents.get_mut(&session) {
+                    match std::fs::metadata(&file) {
+                        Ok(m) => a.files.insert(file.clone(), unix_mtime(&m)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => a.files.remove(&file),
+                        Err(_) => return false,
+                    };
+                    a.set_end();
+                }
+                changed.files.insert(file);
+            }
+            Item::SessionFolder(session) => {
+                if let Some(a) = agents.get_mut(&session) {
+                    a.walked_at = None;
+                }
+            }
+            Item::Other => {}
+            Item::Unclear => return false,
+        }
+        true
     }
 }
 
@@ -901,66 +1136,56 @@ impl Scanner {
         }
     }
 
+    /// Whether a transcript may have changed in the last round (false: surely not, there is no need to open it).
+    pub fn may_have_changed(&self, transcript: &Path) -> bool {
+        self.changed.files.contains(transcript) || self.any_change(transcript)
+    }
+
+    /// Whether anything at all may have changed in the last round in the account folder of this transcript.
+    pub fn any_change(&self, transcript: &Path) -> bool {
+        self.changed.unknown.iter().any(|d| transcript.starts_with(d)) || !self.folders.keys().any(|d| transcript.starts_with(d))
+    }
+
     /// Sessions from the last 3 days and the time of the last session of each account (to collapse idle ones).
     pub fn sessions(&mut self, accounts: &[Account], t: i64) -> (Vec<Session>, Vec<Option<i64>>) {
         let mut out = Vec::new();
         let mut last_activity = vec![None; accounts.len()];
+        self.changed = Changed::default();
+        self.folders.retain(|d, _| accounts.iter().any(|u| &u.dir == d));
         for (ui, u) in accounts.iter().enumerate() {
-            let Ok(projects) = std::fs::read_dir(u.dir.join("projects")) else { continue };
-            for p in projects.flatten() {
-                if !p.file_type().map(|f| f.is_dir()).unwrap_or(false) {
+            let folder = self.folders.entry(u.dir.clone()).or_default();
+            folder.update(&u.dir, t, &mut self.agents, &mut self.changed);
+            for (path, &(m, len)) in &folder.mains {
+                if t - m > ACTIVE_DAYS * 86400 {
                     continue;
                 }
-                // a project folder where no new file appeared for 14 days holds no session from the last 7 days (sessions do not run for weeks)
-                let dir_mtime =
-                    p.metadata().ok().and_then(|x| x.modified().ok()).and_then(|x| x.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(t);
-                if t - dir_mtime > 2 * ACTIVE_DAYS * 86400 {
+                let ag = self.agents.entry(path.clone()).or_default();
+                ag.refresh(path, m, t, folder.watch.is_on());
+                let end = ag.end.max(m);
+                if t - end > SESSION_DAYS * 86400 {
+                    // older than the list: still keeps the account among the active ones (its header is not read)
+                    last_activity[ui] = Some(last_activity[ui].unwrap_or(0).max(end));
                     continue;
                 }
-                let Ok(files) = std::fs::read_dir(p.path()) else { continue };
-                for s in files.flatten() {
-                    let path = s.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                        continue;
-                    }
-                    // modification time from the directory entry (Windows gives it without another call)
-                    let Some(m) = s.metadata().ok().and_then(|x| x.modified().ok()).and_then(|x| x.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64)
-                    else {
-                        continue;
-                    };
-                    if t - m > ACTIVE_DAYS * 86400 {
-                        continue;
-                    }
-                    let ag = self.agents.entry(path.clone()).or_default();
-                    ag.refresh(&path, m, t);
-                    let agents = ag.files.clone();
-                    let end = ag.end.max(m);
-                    if t - end > SESSION_DAYS * 86400 {
-                        // older than the list: still keeps the account among the active ones (its header is not read)
-                        last_activity[ui] = Some(last_activity[ui].unwrap_or(0).max(end));
-                        continue;
-                    }
-                    let len = s.metadata().map(|m| m.len()).unwrap_or(0);
-                    let h = self.headers.entry(path.clone()).or_insert((None, None, u64::MAX, 0));
-                    // title: read again on each length change while missing; the continuation title at most once per 15 s (reads up to 4 MB)
-                    if h.2 != len && title_is_provisional(&h.0, h.2) && (h.0.is_none() || t - h.3 >= 15) {
-                        let (n, z) = session_header(&path, self.title_pattern.as_deref());
-                        *h = (n, z, len, t);
-                    }
-                    // no human message (only a local command, for example a limit check via /usage) and not running: not real work
-                    // (it never moves the account up, not even while it runs: a periodic /usage check is no activity;
-                    // a running one stays in the session list)
-                    if h.0.is_none() {
-                        if !running_at(end, t) {
-                            continue;
-                        }
-                    } else {
-                        last_activity[ui] = Some(last_activity[ui].unwrap_or(0).max(end));
-                    }
-                    let start = h.1.unwrap_or(m).min(end);
-                    let title = h.0.clone().unwrap_or_else(|| no_prompt().into());
-                    out.push(Session { path, account: ui, title, start, end, agents });
+                let h = self.headers.entry(path.clone()).or_insert((None, None, u64::MAX, 0));
+                // title: read again on each length change while missing; the continuation title at most once per 15 s (reads up to 4 MB)
+                if h.2 != len && title_is_provisional(&h.0, h.2) && (h.0.is_none() || t - h.3 >= 15) {
+                    let (n, z) = session_header(path, self.title_pattern.as_deref());
+                    *h = (n, z, len, t);
                 }
+                // no human message (only a local command, for example a limit check via /usage) and not running: not real work
+                // (it never moves the account up, not even while it runs: a periodic /usage check is no activity;
+                // a running one stays in the session list)
+                if h.0.is_none() {
+                    if !running_at(end, t) {
+                        continue;
+                    }
+                } else {
+                    last_activity[ui] = Some(last_activity[ui].unwrap_or(0).max(end));
+                }
+                let start = h.1.unwrap_or(m).min(end);
+                let title = h.0.clone().unwrap_or_else(|| no_prompt().into());
+                out.push(Session { path: path.clone(), account: ui, title, start, end, agents: ag.files.keys().cloned().collect() });
             }
         }
         // running first, then by start, newest first
@@ -1085,6 +1310,7 @@ pub struct Timeline {
     pub path: PathBuf,
     pub rows: Vec<Row>,
     sources: Vec<Source>,
+    loaded: bool,
     counter: u64,
     /// Incremented on every change (redraw, row height recompute).
     pub version: u64,
@@ -1100,6 +1326,7 @@ impl Timeline {
             path: path.to_path_buf(),
             rows: Vec::new(),
             sources: vec![Source { path: path.to_path_buf(), agent: None, reader: LineReader::default(), state: TranscriptState::default() }],
+            loaded: false,
             counter: 0,
             version: 0,
             reordered: true,
@@ -1109,15 +1336,26 @@ impl Timeline {
 
     /// Loads what was added in the session and in the agent transcripts. Returns true on change.
     pub fn refresh(&mut self, agents: &[PathBuf]) -> bool {
-        for a in agents {
-            if !self.sources.iter().any(|s| &s.path == a) {
-                self.sources.push(Source { path: a.clone(), agent: Some(agent_label(a)), reader: LineReader::default(), state: TranscriptState::default() });
-            }
+        self.refresh_changed(agents, &|_| true)
+    }
+
+    /// Like `refresh`, but a transcript that was read before is opened only when `may_have_changed` says so.
+    pub fn refresh_changed(&mut self, agents: &[PathBuf], may_have_changed: &dyn Fn(&Path) -> bool) -> bool {
+        let known: HashSet<&Path> = self.sources.iter().map(|s| s.path.as_path()).collect();
+        let new: Vec<PathBuf> = agents.iter().filter(|a| !known.contains(a.as_path())).cloned().collect();
+        // the first call reads everything
+        let read_before = if self.loaded { self.sources.len() } else { 0 };
+        self.loaded = true;
+        for a in new {
+            self.sources.push(Source { agent: Some(agent_label(&a)), path: a, reader: LineReader::default(), state: TranscriptState::default() });
         }
         let mut fresh: Vec<Row> = Vec::new();
         let mut any_truncated = false;
         let mut images = false;
         for si in 0..self.sources.len() {
+            if si < read_before && !self.sources[si].reader.failed && !may_have_changed(&self.sources[si].path) {
+                continue;
+            }
             let (truncated, lines) = {
                 let src = &mut self.sources[si];
                 src.reader.read_with_pos(&src.path)
@@ -1230,6 +1468,141 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join("trayhawk").join(format!("test-{name}-{}", std::process::id()))
+    }
+
+    /// An account with sessions s1 and s2 in project p, s1 with one agent.
+    fn small_account(name: &str) -> (PathBuf, Vec<Account>, PathBuf, PathBuf) {
+        let root = temp_dir(name);
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join(".claude").join("projects").join("p");
+        let (main, agent) = (project.join("s1.jsonl"), project.join("s1").join("subagents").join("agent-a.jsonl"));
+        std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        let user = r#"{"type":"user","timestamp":"2026-12-07T18:24:32.909Z","message":{"role":"user","content":"Build the report"}}"#;
+        for p in [&main, &agent, &project.join("s2.jsonl")] {
+            std::fs::write(p, format!("{user}\n")).unwrap();
+        }
+        let accounts = crate::accounts::find_accounts(Some(&root), None, &Default::default(), &mut Default::default());
+        assert_eq!(accounts.len(), 1);
+        (root, accounts, main, agent)
+    }
+
+    /// Rounds at time `t` until `ok` (Windows may report a change a moment later).
+    fn rounds_until(sc: &mut Scanner, accounts: &[Account], t: i64, ok: impl Fn(&[Session], &Scanner) -> bool) {
+        let start = std::time::Instant::now();
+        loop {
+            let (s, _) = sc.sessions(accounts, t);
+            if ok(&s, sc) {
+                return;
+            }
+            assert!(start.elapsed().as_secs() < 10, "not seen: {s:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn folders_that_come_go_and_get_another_name() {
+        let (root, accounts, main, agent) = small_account("folders");
+        let t = now();
+        let mut sc = Scanner::default();
+        assert_eq!(sc.sessions(&accounts, t).0.len(), 2);
+        assert!(sc.may_have_changed(&main), "the first round knows nothing yet");
+        sc.sessions(&accounts, t + 1);
+        assert!(!sc.may_have_changed(&main) && !sc.may_have_changed(&agent));
+        // an agent goes, a new one comes in a new folder
+        std::fs::remove_file(&agent).unwrap();
+        let new = main.with_extension("").join("workflows").join("wf_1").join("agent-b.jsonl");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, "{}\n").unwrap();
+        rounds_until(&mut sc, &accounts, t + 2, |s, _| s.iter().any(|s| s.path == main && s.agents == [new.clone()]));
+        // the project gets another name, a session is deleted
+        let (p, q) = (main.parent().unwrap().to_path_buf(), accounts[0].dir.join("projects").join("q"));
+        std::fs::rename(&p, &q).unwrap();
+        std::fs::remove_file(q.join("s2.jsonl")).unwrap();
+        rounds_until(&mut sc, &accounts, t + 10, |s, _| s.len() == 1 && s[0].path == q.join("s1.jsonl"));
+        // the whole account folder gets another name and a new one takes its place
+        std::fs::rename(&accounts[0].dir, root.join("old")).unwrap();
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("s3.jsonl"), "").unwrap();
+        rounds_until(&mut sc, &accounts, t + 80, |s, _| s.len() == 1 && s[0].path == p.join("s3.jsonl"));
+        std::fs::write(p.join("s4.jsonl"), "").unwrap();
+        rounds_until(&mut sc, &accounts, t + 81, |s, _| s.len() == 2);
+        drop(sc);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_program_that_keeps_its_file_open_is_seen() {
+        use std::io::Write;
+        let (root, accounts, main, agent) = small_account("open");
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        for p in [&main, &agent] {
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(past).unwrap();
+        }
+        let t = now();
+        let mut sc = Scanner::default();
+        let running = |s: &[Session]| s.iter().any(|s| s.path == main && s.is_running(t));
+        assert!(!running(&sc.sessions(&accounts, t).0));
+        for (i, p) in [&main, &agent].into_iter().enumerate() {
+            let mut f = std::fs::File::options().append(true).open(p).unwrap();
+            f.write_all(b"{}\n").unwrap();
+            // not closed: at the latest the question after LOST_S finds it
+            rounds_until(&mut sc, &accounts, t + 10 * (i as i64 + 1), |s, sc| running(s) && sc.may_have_changed(p));
+        }
+        drop(sc);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_flood_of_changes_hides_no_new_agent_of_a_resting_session() {
+        let (root, accounts, main, agent) = small_account("flood");
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5 * 3600);
+        for p in [&main, &agent] {
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(past).unwrap();
+        }
+        let t = now();
+        let mut sc = Scanner::default();
+        assert!(sc.sessions(&accounts, t).0.iter().any(|s| s.path == main && !s.is_running(t)));
+        let junk = accounts[0].dir.join("debug");
+        std::fs::create_dir_all(&junk).unwrap();
+        for i in 0..1500 {
+            std::fs::write(junk.join(format!("a rather long file name so that the buffer fills up quickly {i}.txt")), "").unwrap();
+        }
+        let new = agent.with_file_name("agent-b.jsonl");
+        std::fs::write(&new, "{}\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let last = (1..=65).map(|k| sc.sessions(&accounts, t + k).0).last().unwrap();
+        assert!(last.iter().any(|s| s.path == main && s.is_running(t) && s.agents.contains(&new)));
+        drop(sc);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_transcript_held_for_a_moment_is_read_in_the_next_round() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (root, _, main, _) = small_account("held");
+        let mut tl = Timeline::new(&main);
+        assert!(tl.refresh(&[]));
+        let reply = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#;
+        std::fs::write(&main, format!("{}{reply}\n", std::fs::read_to_string(&main).unwrap())).unwrap();
+        let held = std::fs::File::options().read(true).share_mode(0).open(&main).unwrap();
+        assert!(!tl.refresh_changed(&[], &|_| true));
+        drop(held);
+        // the change was reported in the last round and not again
+        assert!(tl.refresh_changed(&[], &|_| false));
+        assert_eq!(tl.rows.len(), 2);
+        assert!(!tl.refresh_changed(&[], &|_| false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reader_keeps_no_memory_of_what_it_has_read() {
+        let mut r = LineReader::default();
+        let line = "x".repeat(100_000);
+        let mut bytes = format!("{line}\n").repeat(50).into_bytes();
+        bytes.extend_from_slice(b"half");
+        assert_eq!(r.push(&bytes).len(), 50);
+        assert!(r.rest.capacity() <= 2 * MAX_KEPT_ROOM, "{} bytes kept", r.rest.capacity());
+        assert_eq!(r.push(b" a line\n"), ["half a line"]);
     }
 
     #[test]

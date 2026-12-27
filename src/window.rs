@@ -854,7 +854,8 @@ impl App {
             }
             return;
         }
-        let dirs: Vec<PathBuf> = self.accounts.iter().map(|u| u.dir.clone()).collect();
+        // the monthly sum needs every transcript of the month, so it is counted only where it is shown
+        let dirs: Vec<(PathBuf, bool)> = self.accounts.iter().map(|u| (u.dir.clone(), u.is_api() || self.account_cost_line(u))).collect();
         self.costs.get_or_insert_with(|| CostWorker::start(self.hwnd, WM_COSTS)).set_accounts(&dirs);
     }
 
@@ -1044,13 +1045,20 @@ impl App {
             self.selected = self.default_session(t);
         }
         if let Some(v) = self.selected.clone() {
-            if self.timeline.as_ref().map(|p| p.path != v).unwrap_or(true) {
+            let new = self.timeline.as_ref().is_none_or(|p| p.path != v);
+            if new {
                 self.timeline = Some(Timeline::new(&v));
                 self.row_heights.clear();
             }
-            let agents = self.sessions.iter().find(|r| r.path == v).map(|r| r.agents.clone()).unwrap_or_else(|| agent_transcripts(&v));
+            let scanner = &self.scanner;
+            let agents = match self.sessions.iter().find(|r| r.path == v) {
+                Some(r) => r.agents.clone(),
+                // no longer in the list (older than 3 days): its folders are walked only when something may be new there
+                None if new || scanner.any_change(&v) => agent_transcripts(&v),
+                None => Vec::new(),
+            };
             if let Some(p) = self.timeline.as_mut() {
-                p.refresh(&agents);
+                p.refresh_changed(&agents, &|f| scanner.may_have_changed(f));
                 // the step got a result from the transcript: another thumbnail source, recompute the row height
                 for o in std::mem::take(&mut p.images_changed) {
                     self.changed_images.insert(image_id(&o));
@@ -1406,12 +1414,15 @@ impl App {
         for sess in &self.sessions {
             sess.path.hash(&mut h);
             sess.title.hash(&mut h);
-            sess.is_running(t).hash(&mut h);
-            sess.end.hash(&mut h);
-            sess.agents.len().hash(&mut h);
-            self.session_wait(sess, t).hash(&mut h);
+            // as they are drawn: a running session writes all the time, but its row only shows the minutes
+            let ended = (!sess.is_running(t)).then_some(sess.end);
+            (ended, sess.duration(t) / 60, sess.agents.len()).hash(&mut h);
+            self.session_wait(sess, t).map(|(w, since_ms)| (w, since_ms, (t - since_ms / 1000) / 60)).hash(&mut h);
         }
-        self.last_activity.hash(&mut h);
+        // the activity of the shown accounts is only their order
+        let (active, inactive) = self.display_indexes(t);
+        active.hash(&mut h);
+        inactive.iter().for_each(|&i| (i, self.last_activity.get(i)).hash(&mut h));
         self.selected.hash(&mut h);
         self.timeline.as_ref().map(|p| (p.version, p.rows.len())).hash(&mut h);
         self.costs_version.hash(&mut h);
@@ -1539,11 +1550,11 @@ impl App {
                 // subscription: what this month would cost through the API, under the limits
                 let lang = i18n::lang();
                 let s = match self.account_costs(&u) {
-                    Some(c) => {
+                    Some(c) if c.month_counted => {
                         let text = i18n::tf(lang, Key::ApiEquivalent, &[&i18n::tf(lang, Key::Usd, &[&costs::month_amount_in(lang, &c.month)])]);
                         costs::with_unpriced_in(lang, text, &c.month)
                     }
-                    None => i18n::trf(Key::ApiEquivalent, &[i18n::tr(Key::CostsCounting)]),
+                    _ => i18n::trf(Key::ApiEquivalent, &[i18n::tr(Key::CostsCounting)]),
                 };
                 p.text(&self.fonts.small, th.muted, &s, rect(pad, y - self.dp(4.0), width, self.dp(18.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
                 y += self.dp(18.0);
@@ -1890,7 +1901,7 @@ impl App {
         let th = self.theme;
         let (pad, width) = self.left_metrics();
         // this month's spending against the budget, colours as a limit
-        let month_sum = if self.config.show_costs { self.account_costs(u).map(|c| c.month.clone()) } else { None };
+        let month_sum = if self.config.show_costs { self.account_costs(u).filter(|c| c.month_counted).map(|c| c.month.clone()) } else { None };
         let month = month_sum.as_ref().map(|s| s.usd);
         let share = budget_share(month, u.monthly_budget_usd);
         let lang = i18n::lang();
@@ -4963,6 +4974,32 @@ mod tests {
         a.demo = Some(PathBuf::from("C:\\demo"));
         assert_eq!(a.refresh_state(), tray_menu::Refresh::Off);
         assert!(!a.start_refresh());
+    }
+
+    #[test]
+    fn a_running_session_is_drawn_again_once_a_minute() {
+        let mut a = App::new(0, 1.0, &options(None), 0);
+        let t = 1_796_670_000;
+        a.accounts = vec![Account::sample(r"C:\claude\a", "a"), Account::sample(r"C:\claude\b", "b")];
+        let session = |account: usize, start: i64, end: i64| Session {
+            path: PathBuf::from(format!(r"C:\claude\{account}\projects\p\s.jsonl")),
+            account,
+            title: "s".into(),
+            start,
+            end,
+            agents: vec![],
+        };
+        let mut look = |sessions: Vec<Session>, t: i64| {
+            a.last_activity = (0..2).map(|i| sessions.iter().filter(|s| s.account == i).map(|s| s.end).max()).collect();
+            a.sessions = sessions;
+            a.compute_signature(t)
+        };
+        let first = look(vec![session(0, t - 120, t), session(1, t - 9000, t - 5000)], t);
+        assert_eq!(first, look(vec![session(0, t - 120, t + 7), session(1, t - 9000, t - 5000)], t + 7), "it only wrote something");
+        assert_ne!(first, look(vec![session(0, t - 90, t), session(1, t - 9000, t - 5000)], t), "another length in minutes");
+        assert_ne!(first, look(vec![session(0, t - 120, t), session(1, t - 9000, t - 4900)], t), "the end of a finished session is shown");
+        assert_ne!(first, look(vec![session(0, t - 120, t - 91), session(1, t - 9000, t - 5000)], t), "it finished");
+        assert_ne!(first, look(vec![session(0, t - 120, t), session(1, t - 5000, t + 1)], t + 1), "the other account goes on and moves up");
     }
 
     #[test]
