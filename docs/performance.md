@@ -1,5 +1,10 @@
 # Performance
 
+**The tables on this page come from small demo data (3 accounts, 24 sessions). They do not show what a lot of real data
+costs.** On a PC where about ten Claude Code sessions were working at the same time, version 0.3.0 with its window visible
+used 17% of one core and 121 MB of private memory (60 seconds, 27 December 2026). Version 0.3.1 has not been measured on
+real data yet. A fix is in progress, and this page will then get numbers measured on real data.
+
 TrayHawk is meant to sit in the tray all day, so it has to be cheap when nothing is happening. These numbers were
 measured on 25 December 2026 on the exact `trayhawk.exe` 0.3.1 that is in the zip. The PC was busy: other programs kept
 the processor near 100% load. That slows single operations down, so a quiet PC should show lower times.

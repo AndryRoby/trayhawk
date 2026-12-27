@@ -154,9 +154,14 @@ TrayHawk uses Windows Terminal if it is installed, otherwise PowerShell, and nee
 
 ## Performance
 
-Measured with the demo data on a busy PC: at most 7.5 MB of private memory, 0.2% of one core while hidden in the tray
-and 1.4% with the window visible. `trayhawk.exe` is 1.8 MB and `trayhawk-cli.exe` 0.7 MB. How it was measured, and how to
-check it on your PC, is in [docs/performance.md](docs/performance.md).
+**With a lot of real data it needs much more than it should.** On a PC where about ten Claude Code sessions were working at
+the same time, version 0.3.0 with its window visible used 17% of one core and 121 MB of private memory (measured for 60
+seconds on 27 December 2026). Version 0.3.1 has not been measured on real data yet, so expect something similar. A fix is
+in progress, and numbers measured on real data will replace this paragraph.
+
+With the small demo data (3 accounts, 24 sessions) on a busy PC, 0.3.1 used at most 7.5 MB of private memory, 0.2% of one
+core while hidden in the tray and 1.4% with the window visible. `trayhawk.exe` is 1.8 MB and `trayhawk-cli.exe` 0.7 MB.
+How it was measured, and how to check it on your PC, is in [docs/performance.md](docs/performance.md).
 
 ## Privacy
 
