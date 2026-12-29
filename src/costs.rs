@@ -271,6 +271,18 @@ pub struct Summary {
 
 pub const MAX_UNPRICED: usize = 8;
 
+impl Summary {
+    /// The sum of two folders of one account.
+    pub fn plus(&mut self, o: &Summary) {
+        self.usage.add(&o.usage);
+        self.usd += o.usd;
+        self.requests += o.requests;
+        self.unpriced.extend(o.unpriced.iter().filter(|m| !self.unpriced.contains(m)).cloned().collect::<Vec<_>>());
+        self.unpriced.sort();
+        self.unpriced.truncate(MAX_UNPRICED);
+    }
+}
+
 /// What is kept per counted request: its tokens (u32 keeps it small) and the number of its price in `Tally::prices`.
 #[derive(Clone, Copy)]
 struct Kept {

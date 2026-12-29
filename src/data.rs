@@ -438,8 +438,9 @@ pub mod icons {
     pub const TEXT: char = '\u{E8BD}';
     pub const THINKING: char = '\u{E82F}';
     pub const ERROR: char = '\u{E783}';
+    /// An old reading.
+    pub const CLOCK: char = '\u{E823}';
     pub const PROMPT: char = '\u{E8C3}';
-    pub const EYE: char = '\u{E890}';
     /// Gear of the settings button (the same code point in Segoe Fluent Icons and Segoe MDL2 Assets).
     pub const SETTINGS: char = '\u{E713}';
     pub const EXPAND: char = char_from(0xE70D);
@@ -453,8 +454,8 @@ pub mod icons {
     pub const ACCOUNT: char = '\u{E77B}';
 
     /// Every glyph the window draws (Segoe Fluent Icons code points, which Segoe MDL2 Assets shares).
-    pub const ALL: [char; 18] =
-        [COMMAND, READ, WRITE, EDIT, SEARCH, AGENT, WORKFLOW, SKILL, WEB, RESULT, TOOL, TEXT, THINKING, ERROR, PROMPT, EYE, EXPAND, COLLAPSE];
+    pub const ALL: [char; 19] =
+        [COMMAND, READ, WRITE, EDIT, SEARCH, AGENT, WORKFLOW, SKILL, WEB, RESULT, TOOL, TEXT, THINKING, ERROR, PROMPT, CLOCK, SETTINGS, EXPAND, COLLAPSE];
 
     /// Glyphs that Segoe MDL2 Assets (Windows 10) lacks, with the glyph to draw instead (checked by the test `icon_glyphs_exist`).
     pub const MDL2_REPLACEMENTS: &[(char, char)] = &[];
@@ -838,13 +839,19 @@ pub const HEADER_BYTES: u64 = 4 * 1024 * 1024;
 /// Title and start from the transcript header (reads at most the first 4 MB). A continuation summary is not a human message:
 /// the title is the first real message after it; until it arrives, the continuation label plus the start of the summary.
 pub fn session_header(path: &Path, pattern: Option<&str>) -> (Option<String>, Option<i64>) {
-    let Ok(f) = std::fs::File::open(path) else { return (None, None) };
-    let mut buf = Vec::new();
-    let _ = f.take(HEADER_BYTES).read_to_end(&mut buf);
+    let (title, start, _) = session_opening(path, pattern);
+    (title, start)
+}
+
+/// session_header and the start of the first human message as it was written (for the search). Stops at that message.
+fn session_opening(path: &Path, pattern: Option<&str>) -> (Option<String>, Option<i64>, Option<String>) {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(path) else { return (None, None, None) };
     let mut start = None;
     let mut continuation = None;
-    for r in buf.split(|&b| b == b'\n') {
-        let Ok(r) = std::str::from_utf8(r) else { continue };
+    for r in std::io::BufReader::with_capacity(64 * 1024, f.take(HEADER_BYTES)).split(b'\n') {
+        let Ok(r) = r else { break };
+        let Ok(r) = std::str::from_utf8(&r) else { continue };
         if r.len() > 512 * 1024 && !r.contains("\"user\"") {
             continue;
         }
@@ -863,13 +870,50 @@ pub fn session_header(path: &Path, pattern: Option<&str>) -> (Option<String>, Op
                             }
                             continue;
                         }
-                        return (Some(session_title(&t, pattern)), time);
+                        let first = shorten(&mask(&t), FIRST_MESSAGE);
+                        return (Some(session_title(&t, pattern)), time, Some(first));
                     }
                 }
             }
         }
     }
-    (continuation, start)
+    (continuation, start, None)
+}
+
+/// How much of the first message a search by name looks through (characters).
+const FIRST_MESSAGE: usize = 300;
+/// The name given to a session is written again and again; the last one is looked for in this much of the end.
+const NAME_TAIL: u64 = 1024 * 1024;
+
+/// What a session can be found by besides its title in the list, and the title and start for one that is not in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Opening {
+    pub title: Option<String>,
+    pub start: Option<i64>,
+    /// The name given to the session in Claude Code (/rename), then the start of its first message.
+    pub others: Vec<String>,
+}
+
+pub fn read_opening(path: &Path, pattern: Option<&str>) -> Opening {
+    let (title, start, first) = session_opening(path, pattern);
+    let others = given_name(path).into_iter().chain(first).collect();
+    Opening { title, start, others }
+}
+
+/// The last {"type":"custom-title","customTitle":"…"} near the end of a transcript.
+fn given_name(path: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(NAME_TAIL))).ok()?;
+    let mut buf = Vec::new();
+    f.take(NAME_TAIL).read_to_end(&mut buf).ok()?;
+    let needle = b"\"custom-title\"";
+    buf.rsplit(|&b| b == b'\n').filter(|l| l.len() < 16 * 1024 && l.windows(needle.len()).any(|w| w == needle)).find_map(|l| {
+        let o = parse(std::str::from_utf8(l).ok()?)?;
+        let name = o.get("customTitle").s().filter(|_| o.get("type").s() == Some("custom-title"))?;
+        Some(shorten(&mask(name), 120)).filter(|n| !n.is_empty())
+    })
 }
 
 /// Whether the title must be read again later: it is missing, or it is only the continuation title and the transcript is still under 4 MB
@@ -889,6 +933,18 @@ pub struct Scanner {
     folders: HashMap<PathBuf, Folder>,
     changed: Changed,
     title_pattern: Option<String>,
+    /// Every transcript of the last ACTIVE_DAYS as the last round saw it.
+    recent: Vec<Recent>,
+}
+
+/// A transcript of the last ACTIVE_DAYS: the search by name also finds those too old for the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recent {
+    pub path: PathBuf,
+    pub account: usize,
+    pub end: i64,
+    pub len: u64,
+    pub listed: bool,
 }
 
 /// Transcripts that changed since the previous round.
@@ -1136,6 +1192,14 @@ impl Scanner {
         }
     }
 
+    pub fn recent(&self) -> &[Recent] {
+        &self.recent
+    }
+
+    pub fn title_pattern(&self) -> Option<&str> {
+        self.title_pattern.as_deref()
+    }
+
     /// Whether a transcript may have changed in the last round (false: surely not, there is no need to open it).
     pub fn may_have_changed(&self, transcript: &Path) -> bool {
         self.changed.files.contains(transcript) || self.any_change(transcript)
@@ -1151,6 +1215,7 @@ impl Scanner {
         let mut out = Vec::new();
         let mut last_activity = vec![None; accounts.len()];
         self.changed = Changed::default();
+        self.recent.clear();
         self.folders.retain(|d, _| accounts.iter().any(|u| &u.dir == d));
         for (ui, u) in accounts.iter().enumerate() {
             let folder = self.folders.entry(u.dir.clone()).or_default();
@@ -1162,7 +1227,9 @@ impl Scanner {
                 let ag = self.agents.entry(path.clone()).or_default();
                 ag.refresh(path, m, t, folder.watch.is_on());
                 let end = ag.end.max(m);
-                if t - end > SESSION_DAYS * 86400 {
+                let listed = t - end <= SESSION_DAYS * 86400;
+                self.recent.push(Recent { path: path.clone(), account: ui, end, len, listed });
+                if !listed {
                     // older than the list: still keeps the account among the active ones (its header is not read)
                     last_activity[ui] = Some(last_activity[ui].unwrap_or(0).max(end));
                     continue;
@@ -1291,6 +1358,11 @@ pub struct Row {
 }
 
 impl Row {
+    /// A row for tests.
+    #[cfg(test)]
+    pub fn sample(step: Step, agent: Option<&str>) -> Row {
+        Row { step, agent: agent.map(String::from), seq: 0 }
+    }
     /// Stable sequence number of the row (not changed by reordering or trimming the start); the window's scroll anchor.
     pub fn seq(&self) -> u64 {
         self.seq

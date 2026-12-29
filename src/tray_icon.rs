@@ -1,9 +1,10 @@
-// The usage tray icon ("tray_icon": "usage"): the week's percent of one account as a white number on a rounded square
-// in the colour of the forecast (crate::pace::icon_color). The number is real text: Bold Bahnschrift through GDI
+// The usage tray icon ("tray_icon": "usage"): the week's percent of one account as a number on a rounded square in the
+// colour of the forecast (crate::pace::icon_color) and of the look. The number is real text: Bold Bahnschrift through GDI
 // (Segoe UI when Bahnschrift is missing), the largest size whose ink fits inside the square, centred on its ink.
-// Below 24 px it is drawn without smoothing, so every pixel is white or the background; from 24 px it is smoothed.
+// Below 24 px it is drawn without smoothing, so every pixel is the number or the background; from 24 px it is smoothed.
 // Pure functions up to `icon_handle`, which turns the pixels into an HICON.
-use crate::draw::Font;
+use crate::config::Look;
+use crate::draw::{Font, INK, YELLOW};
 use crate::ffi::*;
 use crate::pace::IconColor;
 use std::ffi::c_void;
@@ -16,14 +17,40 @@ pub const SIZES: [i32; 4] = [16, 20, 24, 32];
 pub const FACE: &str = "Bahnschrift";
 pub const FACE_FALLBACK: &str = "Segoe UI";
 
-/// Background of the icon (0xRRGGBB). The white number has a contrast of at least 4.5:1 on it, and the square itself at
-/// least 3:1 against a dark and a light taskbar (tests::contrast_of_the_number_and_the_square).
-pub fn background(c: IconColor) -> u32 {
-    match c {
-        IconColor::Green => 0x2E7D32,
-        IconColor::Orange => 0xB35F00,
-        IconColor::Red => 0xC62828,
-        IconColor::Gray => 0x71757B,
+/// The colours of the icon: the square and the number on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paint {
+    pub square: u32,
+    pub number: u32,
+}
+
+/// The colours of a level in a look. The same state has the same colour as in the window: yellow while nothing is wrong,
+/// orange, red, grey for an old reading. In the Bold look the first two are the panel and its inverted card, which
+/// depend on a light or dark taskbar. A light square has a dark number and a dark one a light number, so the levels
+/// differ in brightness too.
+pub fn paint(c: IconColor, look: Look, light_taskbar: bool) -> Paint {
+    let yellow = Paint { square: YELLOW, number: INK };
+    let ink = Paint { square: INK, number: YELLOW };
+    let white_on = |square: u32| Paint { square, number: 0xFF_FF_FF };
+    match (c, look == Look::Bold) {
+        (IconColor::Green, false) => yellow,
+        (IconColor::Orange, false) => white_on(0xB0_51_00),
+        (IconColor::Green, true) => {
+            if light_taskbar {
+                yellow
+            } else {
+                ink
+            }
+        }
+        (IconColor::Orange, true) => {
+            if light_taskbar {
+                ink
+            } else {
+                yellow
+            }
+        }
+        (IconColor::Red, _) => white_on(0xC6_28_28),
+        (IconColor::Gray, _) => white_on(0x71_75_7B),
     }
 }
 
@@ -179,10 +206,10 @@ fn dash_mask(size: i32) -> Vec<u8> {
 }
 
 /// Pixels of the icon in `face` (BGRA with straight alpha, 0xAARRGGBB, row by row).
-pub fn icon_pixels_in(size: i32, percent: Option<f64>, color: IconColor, face: &'static str) -> Vec<u32> {
+pub fn icon_pixels_in(size: i32, percent: Option<f64>, paint: Paint, face: &'static str) -> Vec<u32> {
     let s = size.clamp(8, 256);
     let cov = icon_text(percent).and_then(|t| number(s, &t, face)).map(|n| n.coverage).unwrap_or_else(|| dash_mask(s));
-    let bg = background(color);
+    let (bg, ink) = (paint.square, paint.number);
     let mut out = vec![0u32; (s * s) as usize];
     for y in 0..s {
         for x in 0..s {
@@ -192,7 +219,7 @@ pub fn icon_pixels_in(size: i32, percent: Option<f64>, color: IconColor, face: &
             }
             let i = (y * s + x) as usize;
             let k = cov[i] as u32;
-            let mix = |sh: u32| ((((bg >> sh) & 0xFF) * (255 - k) + 255 * k + 127) / 255) << sh;
+            let mix = |sh: u32| ((((bg >> sh) & 0xFF) * (255 - k) + ((ink >> sh) & 0xFF) * k + 127) / 255) << sh;
             out[i] = (((a * 255.0).round() as u32) << 24) | mix(16) | mix(8) | mix(0);
         }
     }
@@ -200,9 +227,9 @@ pub fn icon_pixels_in(size: i32, percent: Option<f64>, color: IconColor, face: &
 }
 
 /// Pixels of the icon (BGRA with straight alpha, 0xAARRGGBB, row by row): the rounded square in the colour and the
-/// percent in white, rounded down; a dash without a percent.
-pub fn icon_pixels(size: i32, percent: Option<f64>, color: IconColor) -> Vec<u32> {
-    icon_pixels_in(size, percent, color, icon_face())
+/// percent on it, rounded down; a dash without a percent.
+pub fn icon_pixels(size: i32, percent: Option<f64>, paint: Paint) -> Vec<u32> {
+    icon_pixels_in(size, percent, paint, icon_face())
 }
 
 /// An HICON from the pixels of `icon_pixels` (alpha from the pixels, an empty mask); 0 on a failure.
@@ -251,8 +278,8 @@ pub fn icon_handle(px: &[u32], size: i32) -> HICON {
 /// The values on the sheet: one and two digits, every colour, 100 and no data.
 pub const SHEET_VALUES: [Option<f64>; 8] = [Some(0.0), Some(7.0), Some(42.0), Some(86.0), Some(91.0), Some(97.0), Some(100.0), None];
 
-/// A sheet to judge the icons by eye (`trayhawk --snapshot-tray-icons <folder>`): one row per colour (green, orange,
-/// red, grey) on a dark and on a light taskbar, in columns the sizes 16, 20, 24 and 32 with SHEET_VALUES, enlarged
+/// A sheet to judge the icons by eye (`trayhawk --snapshot-tray-icons <folder>`): one row per level (good, orange, red,
+/// old) on a dark and on a light taskbar, first Calm and Classic, then Bold, in columns the sizes 16, 20, 24 and 32 with SHEET_VALUES, enlarged
 /// `zoom` times without smoothing, in `face`. Returns the pixels (0xAARRGGBB, opaque) and the size.
 pub fn sheet_in(zoom: i32, face: &'static str) -> (Vec<u32>, i32, i32) {
     let zoom = zoom.clamp(1, 8);
@@ -261,16 +288,17 @@ pub fn sheet_in(zoom: i32, face: &'static str) -> (Vec<u32>, i32, i32) {
     let cell = |s: i32| s + 2 * pad;
     let w1: i32 = SIZES.iter().map(|&s| cell(s) * SHEET_VALUES.len() as i32 + pad).sum();
     let row_h = cell(32);
-    let h1 = row_h * (colors.len() as i32 * 2);
+    let rows: Vec<(IconColor, Look)> = [Look::Calm, Look::Bold].into_iter().flat_map(|l| colors.map(|c| (c, l))).collect();
+    let h1 = row_h * (rows.len() as i32 * 2);
     let (w, h) = (w1 * zoom, h1 * zoom);
     let mut out = vec![0xFF00_0000u32; (w * h) as usize];
-    for (ci, &c) in colors.iter().enumerate() {
+    for (ci, &(c, look)) in rows.iter().enumerate() {
         for (bi, under) in [0x1C1C1Cu32, 0xF3F3F3].into_iter().enumerate() {
             let y0 = (ci as i32 * 2 + bi as i32) * row_h;
             let mut x0 = 0;
             for &s in SIZES.iter() {
                 for v in SHEET_VALUES {
-                    let px = icon_pixels_in(s, v, c, face);
+                    let px = icon_pixels_in(s, v, paint(c, look, bi == 1), face);
                     for y in 0..cell(32) {
                         for x in 0..cell(s) {
                             let (ix, iy) = (x - pad, y - (row_h - s) / 2);
@@ -303,12 +331,12 @@ pub fn sheet_in(zoom: i32, face: &'static str) -> (Vec<u32>, i32, i32) {
 
 /// Large icons side by side on a taskbar colour, for the pictures of the README: `size` px each, `gap` px around them.
 /// Returns the pixels (0xAARRGGBB, opaque) and the size of the picture.
-pub fn row(size: i32, gap: i32, icons: &[(f64, IconColor)], under: u32) -> (Vec<u32>, i32, i32) {
+pub fn row(size: i32, gap: i32, icons: &[(f64, Paint)], under: u32) -> (Vec<u32>, i32, i32) {
     let (w, h) = ((size + gap) * icons.len() as i32 + gap, size + 2 * gap);
     let mut out = vec![0xFF00_0000 | under; (w * h) as usize];
-    for (i, &(percent, color)) in icons.iter().enumerate() {
+    for (i, &(percent, paint)) in icons.iter().enumerate() {
         let x0 = gap + i as i32 * (size + gap);
-        for (k, p) in icon_pixels(size, Some(percent), color).into_iter().enumerate() {
+        for (k, p) in icon_pixels(size, Some(percent), paint).into_iter().enumerate() {
             let (x, y) = (x0 + k as i32 % size, gap + k as i32 / size);
             out[(y * w + x) as usize] = 0xFF00_0000 | crate::draw::mix(under, p & 0xFF_FFFF, (p >> 24) as f32 / 255.0);
         }
@@ -381,11 +409,22 @@ mod tests {
 
     #[test]
     fn contrast_of_the_number_and_the_square() {
-        for c in [IconColor::Green, IconColor::Orange, IconColor::Red, IconColor::Gray] {
-            let bg = background(c);
-            assert!(contrast(0xFF_FFFF, bg) >= 4.5, "{c:?}: number {:.2}", contrast(0xFF_FFFF, bg));
-            for taskbar in [0x1C_1C1C, 0xF3_F3F3] {
-                assert!(contrast(taskbar, bg) >= 3.0, "{c:?} on {taskbar:06X}: {:.2}", contrast(taskbar, bg));
+        for look in Look::ALL {
+            for c in [IconColor::Green, IconColor::Orange, IconColor::Red, IconColor::Gray] {
+                for (light, taskbar) in [(false, 0x1C_1C1C), (true, 0xF3_F3F3)] {
+                    let p = paint(c, look, light);
+                    assert!(contrast(p.number, p.square) >= 4.5, "{look:?} {c:?}: number {:.2}", contrast(p.number, p.square));
+                    // the square or, where it melts into the taskbar, the number itself stands out
+                    let seen = contrast(taskbar, p.square).max(contrast(taskbar, p.number));
+                    assert!(seen >= 3.0, "{look:?} {c:?} on {taskbar:06X}: {seen:.2}");
+                }
+            }
+        }
+        // no two levels look the same
+        for look in Look::ALL {
+            for light in [false, true] {
+                let all = [IconColor::Green, IconColor::Orange, IconColor::Red, IconColor::Gray].map(|c| paint(c, look, light));
+                assert!((0..4).all(|i| (i + 1..4).all(|j| all[i] != all[j])));
             }
         }
     }
@@ -429,10 +468,11 @@ mod tests {
                     // below 24 px only white or the background: no half-tone pixel
                     if !smooth(s) {
                         assert!(n.coverage.iter().all(|k| *k == 0 || *k == 255), "{p} at {s} px in {face}: half-tones");
-                        let px = icon_pixels_in(s, Some(p as f64), IconColor::Green, face);
+                        let two = paint(IconColor::Orange, Look::Calm, true);
+                        let px = icon_pixels_in(s, Some(p as f64), two, face);
                         for &c in px.iter() {
                             if c >> 24 == 0xFF {
-                                assert!(c == 0xFFFF_FFFF || c & 0xFF_FFFF == background(IconColor::Green), "{p} at {s} px: {c:08X}");
+                                assert!(c == 0xFFFF_FFFF || c & 0xFF_FFFF == two.square, "{p} at {s} px: {c:08X}");
                             }
                         }
                     } else {
@@ -494,30 +534,31 @@ mod tests {
 
     #[test]
     fn colours_no_data_and_the_handle() {
-        let g = icon_pixels(16, Some(42.0), IconColor::Gray);
-        let r = icon_pixels(16, Some(42.0), IconColor::Red);
-        assert!(g.contains(&(0xFF00_0000 | background(IconColor::Gray))) && r.contains(&(0xFF00_0000 | background(IconColor::Red))));
+        let of = |c: IconColor| paint(c, Look::Calm, true);
+        let g = icon_pixels(16, Some(42.0), of(IconColor::Gray));
+        let r = icon_pixels(16, Some(42.0), of(IconColor::Red));
+        assert!(g.contains(&(0xFF00_0000 | of(IconColor::Gray).square)) && r.contains(&(0xFF00_0000 | of(IconColor::Red).square)));
         assert_eq!(g.iter().filter(|c| **c == 0xFFFF_FFFF).count(), r.iter().filter(|c| **c == 0xFFFF_FFFF).count(), "the colour does not move the number");
         // corners are transparent, the middle opaque
         assert_eq!(g[0] >> 24, 0);
         assert_eq!(g[(8 * 16 + 8) as usize] >> 24, 0xFF);
         // no data: a dash, no digit
-        let none = icon_pixels(16, None, IconColor::Gray);
+        let none = icon_pixels(16, None, of(IconColor::Gray));
         let white: Vec<usize> = (0..256).filter(|&i| none[i] == 0xFFFF_FFFF).collect();
         assert!(!white.is_empty());
         let rows: std::collections::BTreeSet<usize> = white.iter().map(|i| i / 16).collect();
         assert!(rows.len() <= 2, "a dash is one or two rows: {rows:?}");
         for &s in &SIZES {
-            let px = icon_pixels(s, Some(88.0), IconColor::Orange);
+            let px = icon_pixels(s, Some(88.0), of(IconColor::Orange));
             assert_eq!(px.len(), (s * s) as usize);
             let h = icon_handle(&px, s);
             assert_ne!(h, 0, "{s} px");
             unsafe { DestroyIcon(h) };
         }
         assert_eq!(icon_handle(&[0; 3], 16), 0);
-        let (px, w, h) = row(64, 8, &[(41.0, IconColor::Green), (88.0, IconColor::Orange)], 0x1C_1C1C);
+        let (px, w, h) = row(64, 8, &[(41.0, of(IconColor::Green)), (88.0, of(IconColor::Orange))], 0x1C_1C1C);
         assert_eq!((px.len(), w, h), (152 * 80, 152, 80));
-        assert!(px.contains(&(0xFF00_0000 | background(IconColor::Orange))) && px[0] == 0xFF1C_1C1C);
+        assert!(px.contains(&(0xFF00_0000 | of(IconColor::Orange).square)) && px[0] == 0xFF1C_1C1C);
         let (sheet, w, h) = sheet(2);
         assert_eq!(sheet.len(), (w * h) as usize);
         assert!(sheet.iter().all(|c| c >> 24 == 0xFF));

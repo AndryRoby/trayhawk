@@ -8,7 +8,18 @@ network calls and never reads a token. Windows 10 and 11, x64, MIT license.
 **[Download the latest release](https://github.com/AndryRoby/trayhawk/releases/latest)** ·
 [Turn on alerts and limits](#turn-on-alerts-and-limits) · [Uninstall](#uninstall)
 
-![A session of the personal account starts waiting for approval, its week reaches 100% before the reset, and the tray icon shows the percent](docs/demo.gif)
+![A session of the personal account starts waiting for approval, its week reaches 100% before the reset, then the same window in the other looks](docs/demo.gif)
+
+<table>
+<tr>
+<td><img src="docs/look-calm.png" alt="Calm: a quiet window with thin yellow bars"></td>
+<td><img src="docs/look-classic.png" alt="Classic: a yellow header with an engraved hawk and large numbers"></td>
+<td><img src="docs/look-bold.png" alt="Bold: a dark window with yellow numbers, the account that runs out is a yellow card"></td>
+</tr>
+<tr><td align="center"><b>Calm</b></td><td align="center"><b>Classic</b></td><td align="center"><b>Bold</b></td></tr>
+</table>
+
+Three looks, each light and dark. Switch them in Settings or in the tray menu.
 
 All pictures show made-up demo data. `trayhawk.exe --demo` shows the same data on your PC and reads nothing of yours. To end
 it, right-click its tray icon and pick **Quit**.
@@ -17,10 +28,10 @@ it, right-click its tray icon and pick **Quit**.
 
 ## What you see
 
-**A session waits for you.** An orange dot and "waiting for approval", or a blue dot and "waiting for your reply", next
-to the session, and one tray balloon per wait. Needs the hooks, which you [turn on once per account](#turn-on-alerts-and-limits).
+**A session waits for you.** "Waiting for approval" in orange, or "waiting for your reply" in blue, under the session (a
+filled label in Classic and Bold), and one tray balloon per wait. Needs the hooks, which you [turn on once per account](#turn-on-alerts-and-limits).
 
-<img src="docs/waiting.png" width="560" alt="Session list: Migrate the photo library to the new folder layout, waiting for approval, in orange">
+<img src="docs/waiting.png" width="560" alt="Session list: Migrate the photo library to the new folder layout, with the orange label waiting for approval">
 
 **Will the week last?** Under each subscription account: how much of the week is used, when it resets and a forecast.
 It turns orange when the week runs out before the reset at your current pace.
@@ -30,7 +41,7 @@ It turns orange when the week runs out before the reset at your current pace.
 **The number in the tray.** If you like, the week's percent of one account replaces the logo, in the colour of the
 forecast.
 
-<img src="docs/tray-icons.png" width="560" alt="Tray icons on a dark and a light taskbar: 41 in green, 88 in orange, 97 in red, 63 in grey">
+<img src="docs/tray-icons.png" width="560" alt="Tray icons on a dark and a light taskbar: 41 on yellow, 88 on orange, 97 on red, 63 on grey">
 
 **Every step, live.** The prompt, commands, files read and edited, searches, agents and their own steps, images and
 errors of the session you select.
@@ -44,7 +55,7 @@ Also in the window:
 
 - every `.claude*` folder in your profile, `CLAUDE_CONFIG_DIR` and any folder you add, with the sessions of the last 3 days;
 - tokens and cost per session and per month, labeled "API-equivalent" on a subscription, and a monthly budget for API key accounts;
-- search (Ctrl+F) across titles and steps;
+- search: start typing the name of a session of the last 7 days, or a word from the steps of the last 3 days;
 - English and Slovak, light and dark, sharp on every display scale;
 - strings that look like keys or tokens are masked before they are shown.
 
@@ -102,7 +113,8 @@ it up by hand, are in [docs/limits.md](docs/limits.md).
 ## Limits and forecast
 
 - **Forecast:** "reaches 100% on Tue 8 Dec 12:01, 13 h 59 min before reset" or "lasts until reset (~75%)", at the pace of the
-  last 24 hours. With too few readings it uses the week average, then the last 3 hours, or says "pace not known yet".
+  last 3 hours. With too few fresh readings it uses the last 24 hours, then the week average (Full says which one), or
+  says "pace not known yet".
 - **Week details** in Settings: Compact shows that one sentence. Full also shows the pace in percentage points per hour,
   how fast you can go to use exactly 100% by the reset, and the weeks of single models.
 - **Tray icon** in Settings: the logo, or the week's percent of the account with the highest week or of one you pick.
@@ -113,8 +125,10 @@ it up by hand, are in [docs/limits.md](docs/limits.md).
 | --- | --- |
 | Red | 95% or more, or used up |
 | Orange | 85% or more, or it runs out before the reset at this pace |
-| Your Windows accent colour (green in the tray icon) | otherwise |
+| Yellow | otherwise |
 | Grey | the reading is older than 2 hours |
+
+In the Bold look an account that would be orange is an inverted card, yellow on dark and dark on yellow.
 
 How the pace is worked out, limits from your own CSV file and "Refresh limits now" are in [docs/limits.md](docs/limits.md#pace-and-forecast).
 
@@ -124,9 +138,11 @@ How the pace is worked out, limits from your own CSV file and "Refresh limits no
 | --- | --- |
 | Click the tray icon | show the window, click again to hide it |
 | Close the window (X or Alt+F4) | hide it, TrayHawk keeps running in the tray |
-| Right-click the tray icon | Show, Settings, Enable limits and alerts, Open config folder, **Quit** |
+| Right-click the tray icon | Show, Settings, Look, Enable limits and alerts, Open config folder, **Quit** |
 | Right-click an account header | Open Claude Code, Open folder, Settings |
-| Ctrl+F, then F3 or Shift+F3 | search, next and previous match, Esc closes it |
+| Type, or Ctrl+F | search by name and in the steps; Up and Down walk through the sessions |
+| F3 or Shift+F3 | the next or previous matching step |
+| Esc | close the search, then hide the window |
 | Up, Down, PgUp, PgDn, Home, End | scroll the timeline |
 | F5 | reload |
 | Ctrl+, or the gear | Settings |
@@ -135,7 +151,7 @@ How the pace is worked out, limits from your own CSV file and "Refresh limits no
 ## Settings
 
 None are needed. The settings window renames accounts, puts them in your own order (drag them), marks API key accounts with
-a monthly budget, and sets the language, appearance, notifications, the tray icon and the week details. Every change is
+a monthly budget, and sets the language, light or dark, the look, notifications, the tray icon and the week details. Every change is
 saved at once into `%APPDATA%\TrayHawk\config.json`. Every field is described in [docs/config.md](docs/config.md).
 
 <img alt="The settings window while the account API key is dragged to a new place" src="docs/screenshot-settings.png" width="560">
@@ -167,7 +183,8 @@ The last column is with `show_account_cost` set to `false` in [the settings file
 memory stays about as high as with the window visible.
 
 After each start, and when a new month begins, TrayHawk reads the transcripts of the month to count tokens and prices. For 45 GB that
-took two and a half minutes of one core. `trayhawk.exe` is 2.0 MB and `trayhawk-cli.exe` 0.7 MB. How it was measured, and how to
+took two and a half minutes of one core. `trayhawk.exe` is 2.5 MB (2.0 MB before the looks came) and `trayhawk-cli.exe` 0.7 MB.
+Side by side on the demo data 0.4.0 needs as much memory as 0.3.3 (10.5 and 10.4 MB of private memory). How it was measured, and how to
 check it on your PC, is in [docs/performance.md](docs/performance.md).
 
 ## Privacy
@@ -187,7 +204,7 @@ No network, no telemetry, no update check. TrayHawk reads the transcripts in you
    - `%LOCALAPPDATA%\TrayHawk` (limits, hook events, undo notes)
    - `%TEMP%\TrayHawk` (images you opened, demo data)
 
-There is no installer and TrayHawk writes nothing to the registry. Two things stay on purpose: the backups
+There is no installer and TrayHawk writes nothing to the registry (without a settings file it only looks there whether an earlier version ran here). Two things stay on purpose: the backups
 `settings.json.trayhawk-backup-*` in your Claude Code folders, which you can delete, and the account folders
 `.claude-<name>`, which hold your Claude Code login and sessions.
 
@@ -207,6 +224,9 @@ There is no installer and TrayHawk writes nothing to the registry. Two things st
 
 MIT, see [LICENSE](LICENSE). See also [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 [SECURITY.md](SECURITY.md).
+
+The hawk is redrawn from the plate "Goshawk and Stanley Hawk" (1832) in John James Audubon's The Birds of America, a work in
+the public domain, after the scan of the National Gallery of Art in Washington.
 
 Not affiliated with Anthropic. Claude and Claude Code are trademarks of Anthropic.
 

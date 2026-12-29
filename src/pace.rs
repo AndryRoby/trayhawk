@@ -123,7 +123,8 @@ pub struct Pace {
     pub per_24h: Option<f64>,
     /// Since the start of the window (reset minus its length).
     pub window_average: Option<f64>,
-    /// The pace of the forecast: 24 h, otherwise the window average, otherwise 3 h.
+    /// The pace of the forecast: the last 3 h when there are readings for it (at least three over at least 30 min),
+    /// otherwise 24 h, otherwise the window average, otherwise what two readings of the last 3 h give.
     pub forecast: Option<(f64, PaceBasis)>,
 }
 
@@ -148,11 +149,26 @@ pub fn pace(samples: &[Sample], resets_at: i64, length: i64) -> Option<Pace> {
         }
         Some(((last.percent - p0) / hours(t0, last.time)).max(0.0))
     };
-    let per_3h = slope(3 * HOUR, 30 * MIN);
+    // the line through all readings of the last 3 h (least squares): what happens now, not an average with days of rest
+    let recent = v.iter().filter(|s| s.time >= last.time - 3 * HOUR).copied().collect::<Vec<_>>();
+    let fresh = (recent.len() >= 3 && last.time - recent[0].time >= 30 * MIN).then(|| {
+        let known_start = (start >= last.time - 3 * HOUR && recent[0].time > start).then_some((start, 0.0));
+        let points: Vec<(f64, f64)> =
+            known_start.into_iter().chain(recent.iter().map(|s| (s.time, s.percent))).map(|(t, p)| (hours(last.time, t), p)).collect();
+        let n = points.len() as f64;
+        let (mx, my) = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
+        let across: f64 = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+        let along: f64 = points.iter().map(|p| (p.0 - mx).powi(2)).sum();
+        (across / along).max(0.0)
+    });
+    let per_3h = fresh.or_else(|| slope(3 * HOUR, 30 * MIN));
     let per_24h = slope(24 * HOUR, 3 * HOUR);
     let window_average = (last.time - start >= 30 * MIN).then(|| (last.percent / hours(start, last.time)).max(0.0));
-    let forecast =
-        per_24h.map(|p| (p, PaceBasis::Day)).or(window_average.map(|p| (p, PaceBasis::WindowAverage))).or(per_3h.map(|p| (p, PaceBasis::ThreeHours)));
+    let forecast = fresh
+        .map(|p| (p, PaceBasis::ThreeHours))
+        .or(per_24h.map(|p| (p, PaceBasis::Day)))
+        .or(window_average.map(|p| (p, PaceBasis::WindowAverage)))
+        .or(per_3h.map(|p| (p, PaceBasis::ThreeHours)));
     Some(Pace { last, per_3h, per_24h, window_average, forecast })
 }
 
@@ -317,20 +333,11 @@ pub fn icon_percent(week: Option<&WindowPace>, now: i64) -> Option<f64> {
     week.filter(|w| !w.is_expired(now)).map(|w| w.percent)
 }
 
-/// The account whose week the icon shows: the one named by `tray_usage_account` (its limits key or its name, any
-/// case), otherwise the one with the highest week. `accounts` are (name, limits key, share of the week now).
-pub fn pick_usage_account(accounts: &[(&str, &str, Option<f64>)], setting: Option<&str>) -> Option<usize> {
-    if let Some(s) = setting.map(str::trim).filter(|s| !s.is_empty()) {
-        let s = s.to_lowercase();
-        let by = |key: bool| accounts.iter().position(|a| (if key { a.1 } else { a.0 }).to_lowercase() == s);
-        if let Some(i) = by(true).or_else(|| by(false)) {
-            return Some(i);
-        }
-    }
-    accounts
-        .iter()
+/// The highest of the week shares, a tie keeps the first; None when none is known.
+pub fn highest_week(weeks: impl Iterator<Item = Option<f64>>) -> Option<usize> {
+    weeks
         .enumerate()
-        .filter_map(|(i, a)| a.2.map(|p| (i, p)))
+        .filter_map(|(i, p)| p.map(|p| (i, p)))
         .fold(None, |best: Option<(usize, f64)>, (i, p)| match best {
             Some((_, b)) if b >= p => best,
             _ => Some((i, p)),
@@ -666,12 +673,33 @@ mod tests {
         let samples: Vec<Sample> = (0..=120).map(|k| s(T - 30 * H + k * 15 * MIN, 40.0 + k as f64 * 0.25, reset)).collect();
         let p = pace(&samples, reset, WEEK).unwrap();
         assert!(close(p.per_24h, 1.0) && close(p.per_3h, 1.0), "{p:?}");
-        assert_eq!(p.forecast.map(|f| f.1), Some(PaceBasis::Day));
+        assert_eq!(p.forecast.map(|f| f.1), Some(PaceBasis::ThreeHours));
         let f = forecast(70.0, T, reset, p.forecast.map(|f| f.0));
         assert_eq!(f.outlook, Outlook::Reaches { at: T + 30 * H, before_reset: 20 * H });
         assert!(close(f.budget, 30.0 / 50.0));
         assert!(matches!(forecast(70.0, T, reset, Some(0.1)).outlook, Outlook::Lasts { .. }));
         assert_eq!(forecast(70.0, T, T - 1, Some(1.0)), Forecast { outlook: Outlook::AfterReset, budget: None });
+    }
+
+    #[test]
+    fn pace_of_the_last_hours_after_days_of_rest() {
+        // an account rested for four days, then works: percent by minutes from the first reading
+        let readings = [(0, 0.0), (18, 0.0), (33, 0.6), (47, 1.1), (62, 2.8), (82, 4.6), (97, 6.9), (118, 9.6), (137, 11.9), (153, 13.7)];
+        let reset = T + 64 * H;
+        let v: Vec<Sample> = readings.iter().map(|&(m, p)| s(T - 153 * MIN + m * MIN, p, reset)).collect();
+        let w = window_pace(&WindowKey::SevenDay, &v, T).unwrap();
+        let (rate, basis) = w.pace.unwrap();
+        assert!(rate > 5.5 && rate < 7.5 && basis == PaceBasis::ThreeHours, "{rate} {basis:?}");
+        assert!(w.window_average.unwrap() < 0.2, "the week average says nothing here");
+        assert!(matches!(w.outlook, Outlook::Reaches { at, .. } if at < T + 16 * H), "{:?}", w.outlook);
+        // two readings, or three within half an hour, are not enough: the week average, and it says so
+        assert_eq!(pace(&v[8..], reset, WEEK).unwrap().forecast.map(|f| f.1), Some(PaceBasis::WindowAverage));
+        let close_together = [s(T - 20 * MIN, 12.0, reset), s(T - 10 * MIN, 13.0, reset), s(T, 13.7, reset)];
+        assert_eq!(pace(&close_together, reset, WEEK).unwrap().forecast.map(|f| f.1), Some(PaceBasis::WindowAverage));
+        // work stopped 3 h ago: idle now, whatever the day was like
+        let mut rest = v.clone();
+        rest.extend((0..=12).map(|k| s(T + k * 15 * MIN, 13.7, reset)));
+        assert!(matches!(window_pace(&WindowKey::SevenDay, &rest, T + 3 * H).unwrap().outlook, Outlook::Idle { .. }));
     }
 
     #[test]
@@ -837,16 +865,12 @@ mod tests {
     }
 
     #[test]
-    fn usage_account_by_setting_or_the_highest_week() {
-        let a = [("Main", "personal", Some(79.0)), ("Second", "second", Some(86.0)), ("API", "api", None)];
-        assert_eq!(pick_usage_account(&a, None), Some(1));
-        assert_eq!(pick_usage_account(&a, Some("PERSONAL")), Some(0), "by limits key");
-        assert_eq!(pick_usage_account(&a, Some("main")), Some(0), "by name");
-        assert_eq!(pick_usage_account(&a, Some("api")), Some(2), "a named account wins even without data");
-        assert_eq!(pick_usage_account(&a, Some("nobody")), Some(1), "unknown: the highest week");
-        assert_eq!(pick_usage_account(&a, Some("  ")), Some(1));
-        assert_eq!(pick_usage_account(&[("A", "a", None)], None), None);
-        assert_eq!(pick_usage_account(&[("A", "a", Some(5.0)), ("B", "b", Some(5.0))], None), Some(0), "a tie keeps the first");
+    fn highest_week_of_the_known_ones() {
+        let h = |v: &[Option<f64>]| highest_week(v.iter().copied());
+        assert_eq!(h(&[Some(79.0), Some(86.0), None]), Some(1));
+        assert_eq!(h(&[None, Some(0.0)]), Some(1));
+        assert_eq!((h(&[None]), h(&[])), (None, None));
+        assert_eq!(h(&[Some(5.0), Some(5.0)]), Some(0), "a tie keeps the first");
     }
 
     #[test]

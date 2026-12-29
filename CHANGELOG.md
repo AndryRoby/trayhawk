@@ -9,6 +9,62 @@ All notable changes to this project are listed here. The format follows
 - Code signing of the executables.
 - A cache for the cost scan, so that a start does not read the whole month again.
 
+## [0.4.0] - 2026-12-30
+
+### Added
+
+- Three looks, each light and dark: **Calm** (yellow only on the bars and in the sign), **Classic** (a yellow header with a
+  hawk, large numbers) and **Bold** (the whole left panel in yellow or ink, an account that runs out is an inverted card).
+  Pick one by its small picture in Settings or under **Look** in the tray menu. The window, the settings, the menus and the
+  tray icon change at once. In `config.json` it is `"look"`.
+- Whoever had TrayHawk before keeps Calm, a new installation starts with Classic.
+- Search by name: just start typing, press Ctrl+F or click the magnifier. The words can stand in any order, with or without
+  accents. It also finds a session by the name you gave it in Claude Code (`/rename`) and by its first message, also those
+  that are not in the list because they are 3 to 7 days old. Sessions found by name come first, those found in their steps
+  below them. Up and Down walk through them.
+- Settings from the keyboard: Tab and Shift+Tab walk through everything, Enter or Space presses, Left and Right change a choice.
+
+### Changed
+
+- The colours are TrayHawk's own yellow and ink instead of the Windows accent colour. The usage tray icon is yellow with a
+  dark number while nothing is wrong (it was green), so it has the same colour as the bar in the window.
+- A state no longer depends on its colour alone: a limit that is nearly used up and an old reading have a sign next to the
+  name, a waiting session is a filled label (Classic, Bold), and in Bold the dots have different shapes.
+- The new sign of TrayHawk, a hawk's head, in the window, in the tray and on the exe.
+- Ctrl+F in the open field selects its text. Esc closes the search first and then hides the window to the tray.
+- Small grey texts are darker on light and lighter on dark, so that every text has a contrast of at least 4.5 to 1.
+
+### Fixed
+
+- A theme fixed in Settings no longer switches when Windows announces some other change of its settings.
+- Rows scrolled out of view are not drawn any more: a long list scrolls and searches faster.
+
+## [0.3.3] - 2026-12-28
+
+### Added
+
+- Every session at work always shows, however many there are (one that wrote something in the last 10 minutes: a long tool
+  call writes nothing for a while). The other sessions of an account show by 5: "Show 10", "Show all (23)", "Less". The
+  window grows with an opened list as far as the screen allows, and goes back with "Less".
+- The list buttons work from the keyboard: Tab and Shift+Tab walk through them, Enter or Space presses, Esc lets go.
+- Equal steps in a row are one row: "Wait for the build, 14×, since 17:30".
+
+### Changed
+
+- Folders signed in to the same account are one section of the window with all their sessions.
+- Accounts without sessions stand behind one row at the bottom.
+- The forecast uses the pace of the last 3 hours when there are at least three readings in them, then the last 24 hours,
+  then the week average. An account that rested for days no longer says "lasts until reset" while it runs at full speed.
+- A program that installs a new version can end TrayHawk with the registered window message `TrayHawk.Quit`; closing the
+  window only hides it in the tray.
+
+### Fixed
+
+- "Number shows" in Settings and the tooltip of the tray icon list each subscription once. Folders with only an API key or
+  without a sign-in are left out, folders of the same account are one choice, and accounts with the same name are told
+  apart by the e-mail or the folder. The choices no longer change places with the activity.
+- With the limits of one account in several folders, the tray icon and its tooltip use the newest reading.
+
 ## [0.3.2] - 2026-12-27
 
 TrayHawk needs far less CPU and memory with a lot of real data. Nothing changes in your settings.

@@ -6,7 +6,8 @@ TrayHawk runs on your PC and talks to nobody. This page lists everything it read
 
 TrayHawk has no network code. It makes no request, sends no telemetry and does not check for updates. The only thing
 that leaves the program is a link you click (for example in the documentation), which opens in your default browser.
-It never talks to an Anthropic service and never reads a token: `.credentials.json` is not opened.
+It never talks to an Anthropic service and never reads a token: `.credentials.json` is not opened. TrayHawk only looks
+whether that file exists, to leave folders without a sign-in out of the tray tooltip and of "Number shows".
 
 ## What it reads
 
@@ -16,11 +17,14 @@ It never talks to an Anthropic service and never reads a token: `.credentials.js
   only the transcripts that did change; names of other files are dropped at once.
 - **Images** that the transcripts point to, for thumbnails. Images on a network share and images inside a `.secrets`
   folder are never read.
-- **`.claude.json`** only when you use an `{email}` template in the settings (in `name`, `limits_key` or
-  `default_limits_key`); only the e-mail address is kept from it.
+- **`.claude.json`** only when you use an `{email}` template in the settings (in `name`, `limits_key`,
+  `default_name` or `default_limits_key`; a default template covers every subscription folder); only the e-mail address
+  is kept from it.
 - **`settings.json`** of an account folder only when you turn the limits and alerts on, undo them or ask for their
   status.
-- **The Windows light or dark app mode and the accent colour** from the registry, read-only.
+- **The Windows light or dark mode** of the apps and of the taskbar from the registry, read-only. At a start
+  without a settings file sometimes also the list of tray icons Windows 11 remembers (`Control Panel\NotifyIconSettings`), only to see
+  whether TrayHawk ran here before; nothing of it is kept.
 - **Your limits CSV**, read-only, when you set `limits_csv`.
 - **`%APPDATA%\TrayHawk\config.json`**, your own settings file (see [docs/config.md](docs/config.md)).
 - **What Claude Code hands to the status line and the hooks** (the usage limits; the hook input, of which only the fields
@@ -50,7 +54,7 @@ It never talks to an Anthropic service and never reads a token: `.credentials.js
   and give a name. TrayHawk writes nothing into it; Claude Code does, when you sign in there. A folder TrayHawk created
   is removed again if starting the terminal fails.
 - **`%APPDATA%\TrayHawk\config.json`** (or the file given with `--config`) only when you change something in the
-  settings window. Only the changed setting changes (other fields and their order stay); the file is written again in a uniform format. The previous file is copied to `config.json.bak` next to it first,
+  settings window or pick a look in the tray menu, and once at the first start of a new installation (the look it starts with). Only the changed setting changes (other fields and their order stay); the file is written again in a uniform format. The previous file is copied to `config.json.bak` next to it first,
   the new text goes to a temporary file `config.json.tmp-<number>` that is renamed over the old file. A file that is not
   valid settings is never overwritten. The folder is created only by that first change or when you click "Open config
   folder" in the tray menu (the "Open config.json" button in the settings window only opens a file that already

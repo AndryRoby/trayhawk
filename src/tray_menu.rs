@@ -1,6 +1,7 @@
 // The menu of the tray icon (right click): Show, Refresh limits now (only with limits_refresh_command), Settings, Enable
 // limits and alerts (one item per account), Open config folder, Quit. Only the item list and the command ids live here (no Win32), so the tests cover them; the window builds
 // the Win32 menu from the list and runs the command.
+use crate::config::Look;
 use crate::i18n::{t, tf, Key, Lang};
 use crate::setup::Plan;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,8 @@ const ID_OPEN_CONFIG: u32 = 3;
 const ID_QUIT: u32 = 4;
 const ID_REFRESH: u32 = 6;
 /// Account i of the "Enable limits and alerts" submenu has the id TOGGLE_BASE + i.
+/// The three looks from here on, in the order of Look::ALL.
+const LOOK_BASE: u32 = 20;
 const TOGGLE_BASE: u32 = 100;
 const TOGGLE_MAX: u32 = 900;
 
@@ -61,6 +64,8 @@ pub enum MenuCmd {
     Quit,
     /// Run `limits_refresh_command` (crate::refresh).
     RefreshLimits,
+    /// Draw the windows in this look.
+    Look(Look),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -69,6 +74,8 @@ pub struct MenuItem {
     pub id: u32,
     pub text: String,
     pub checked: bool,
+    /// One of a group of which exactly one is checked (a dot instead of a check mark).
+    pub one_of: bool,
     pub enabled: bool,
     pub separator: bool,
     pub children: Vec<MenuItem>,
@@ -104,9 +111,26 @@ pub enum Refresh {
 }
 
 /// The menu in the current language.
-pub fn build(accounts: &[MenuAccount], cli_found: bool, demo: bool, refresh: Refresh) -> Vec<MenuItem> {
+pub fn build(accounts: &[MenuAccount], cli_found: bool, demo: bool, refresh: Refresh, look: Look) -> Vec<MenuItem> {
     let lang = crate::i18n::lang();
-    with_refresh(lang, build_in(lang, accounts, cli_found, demo), refresh)
+    with_refresh(lang, with_look(lang, build_in(lang, accounts, cli_found, demo), look), refresh)
+}
+
+/// The menu with the submenu "Look" under Settings; the look in use has a dot.
+pub fn with_look(lang: Lang, mut items: Vec<MenuItem>, look: Look) -> Vec<MenuItem> {
+    let name = |l: Look| match l {
+        Look::Calm => Key::SetLookCalm,
+        Look::Classic => Key::SetLookClassic,
+        Look::Bold => Key::SetLookBold,
+    };
+    let children = Look::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| MenuItem { checked: l == look, one_of: true, ..MenuItem::command(LOOK_BASE + i as u32, t(lang, name(l))) })
+        .collect();
+    let at = items.iter().position(|i| i.id == ID_SETTINGS).map_or(items.len(), |i| i + 1);
+    items.insert(at, MenuItem { text: t(lang, Key::MenuLook).into(), enabled: true, children, ..Default::default() });
+    items
 }
 
 /// The menu with "Refresh limits now" under Show (only when the command is set).
@@ -166,6 +190,7 @@ pub fn command(id: u32) -> Option<MenuCmd> {
         ID_OPEN_CONFIG => Some(MenuCmd::OpenConfigFolder),
         ID_QUIT => Some(MenuCmd::Quit),
         ID_REFRESH => Some(MenuCmd::RefreshLimits),
+        i if (LOOK_BASE..LOOK_BASE + 3).contains(&i) => Some(MenuCmd::Look(Look::ALL[(i - LOOK_BASE) as usize])),
         i if (TOGGLE_BASE..TOGGLE_MAX).contains(&i) => Some(MenuCmd::Toggle((i - TOGGLE_BASE) as usize)),
         _ => None,
     }
@@ -274,6 +299,23 @@ mod tests {
         let m = build_in(Lang::En, &accounts(), true, false);
         for (i, c) in m[2].children.iter().enumerate() {
             assert_eq!(command(c.id), Some(MenuCmd::Toggle(i)));
+        }
+    }
+
+    #[test]
+    fn look_submenu_under_settings_with_one_dot() {
+        for (lang, name, names) in
+            [(Lang::En, "Look", ["Calm", "Classic", "Bold"]), (Lang::Sk, "\u{160}t\u{fd}l", ["Pokojn\u{fd}", "Stredn\u{fd}", "Odv\u{e1}\u{17e}ny"])]
+        {
+            for look in Look::ALL {
+                let m = with_look(lang, build_in(lang, &[], true, false), look);
+                let i = m.iter().position(|i| i.text == name).unwrap();
+                assert_eq!(command(m[i - 1].id), Some(MenuCmd::Settings));
+                assert_eq!(m[i].children.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), names);
+                let on: Vec<_> = m[i].children.iter().filter(|c| c.checked).map(|c| command(c.id)).collect();
+                assert_eq!(on, [Some(MenuCmd::Look(look))]);
+                assert!(m[i].children.iter().all(|c| c.one_of && c.enabled));
+            }
         }
     }
 

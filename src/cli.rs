@@ -44,6 +44,7 @@ pub const WINDOW_OPTIONS: &[(&str, bool)] = &[
     ("--benchmark", false),
     ("--dark", false),
     ("--light", false),
+    ("--look", true),
     ("--lang", true),
     ("--width", true),
     ("--height", true),

@@ -240,16 +240,18 @@ name is 1 to 40 letters, digits, spaces, dots, hyphens or underscores. A model w
 ## Pace and forecast
 
 - **Pace** in percentage points per hour (pp/h): over the last 24 hours, over the last 3 hours, and the week average
-  since the week started (its reset minus 7 days, counted from 0%). The 3-hour pace needs readings at least 30 minutes
-  apart, the 24-hour pace at least 3 hours apart, the average 30 minutes since the start of the week. With too few
-  readings the header says "pace not known yet".
-- **Forecast** at the 24-hour pace (without it the week average, then the 3-hour pace): "reaches 100% on Wed 9 Dec
-  19:48, 3 h 12 min before reset", or "lasts until reset (~97%)".
+  since the week started (its reset minus 7 days, counted from 0%). The 3-hour pace is the line through all readings of
+  these hours (least squares) and needs readings at least 30 minutes apart, the 24-hour pace at least 3 hours apart, the
+  average 30 minutes since the start of the week. With too few readings the header says "pace not known yet".
+- **Forecast** at the pace of the last 3 hours, when there are at least three readings in them. So an account that rested
+  for days and then works shows what happens now. Without fresh readings it uses the 24-hour pace, then the week average;
+  `"full"` says which one. Example: "reaches 100% on Wed 9 Dec 19:48, 3 h 12 min before reset", or "lasts until reset
+  (~97%)".
 - **Budget to the reset**: how many points per hour you can still use so that exactly 100% is used when it resets.
 - **Model weeks** such as "week Fable 0%", when your limits CSV has them (see [Model windows](#option-2-a-csv-file)).
 
 `"limits_detail": "compact"` (the default) shows the forecast as one sentence. `"full"` names the pace it uses
-("forecast: at the pace of the last 24 h ...") and adds a line each for the pace, the budget and the model weeks. The
+("forecast: at the pace of the last 3 h ...") and adds a line each for the pace, the budget and the model weeks. The
 first account also explains the unit: "pp/h = percentage points per hour".
 
 The forecast is written in bold: orange when the week runs out before the reset, red from 95% and when it is used up,
@@ -260,8 +262,14 @@ in the normal text colour when it lasts. An old reading (see below) makes it gre
 `"tray_icon": "usage"` (or "Week in %" in Settings) replaces the logo with the week's percent of one account in Bold
 Bahnschrift (Segoe UI where Bahnschrift is missing), at the size the tray of your screen asks for. The number is the one
 in the window without its decimal: 88.9% shows 88. The colour follows the table [below](#colours). Without a reading and
-after the reset it shows a dash. `tray_usage_account` picks the account by its limits key or name; without it the
-account with the highest week is shown.
+after the reset it shows a dash. `tray_usage_account` picks the account by its limits key, name or folder path; without
+it the account with the highest week is shown.
+
+"Number shows" in Settings and the tooltip list each subscription once. A folder with only an API key, or without a
+sign-in and without a known week, is left out, and a new folder appears by itself once you sign in there. Folders with
+the same e-mail (known when a template uses `{email}`), otherwise with the same limits key, count as one account. When
+two accounts have the same name, the part of the e-mail before the `@` is shown instead, then the whole address, then
+the folder.
 
 The tooltip of the icon, also of the logo, lists the subscription accounts with their week, pace and forecast. Windows
 allows 127 characters, so a long tooltip leaves out details first, shortens a very long account name with "…", and says
@@ -315,11 +323,12 @@ sentence and the usage tray icon. The colour belongs to the number as it is writ
 |---|---|
 | Red | 95% or more, or the limit is used up |
 | Orange | 85% or more, or at the current pace the week runs out before its reset |
-| Your Windows accent colour (green in the icon) | otherwise |
+| Yellow | otherwise (the number in the window has the colour of the text) |
 | Grey | the reading is older than 2 hours; the icon also without a reading and after the reset (a dash) |
 
 The number and bar of a week at 92% that lasts until the reset are orange, not red, and its forecast sentence keeps the
-text colour. The 5 h line under the week uses the same thresholds, 85% and 95% (it has no forecast of its own). When the week is
+text colour. Red and grey also have a sign next to the name of the account. In the Bold look orange is an inverted card
+(yellow on dark, dark on yellow), and so is its tray icon. The 5 h line under the week uses the same thresholds, 85% and 95% (it has no forecast of its own). When the week is
 not known, the 5 h share is the number on the right and is coloured by these thresholds too.
 
 The monthly budget of an **API key account** keeps its own scale: orange from 75% and red from 90% of the budget you

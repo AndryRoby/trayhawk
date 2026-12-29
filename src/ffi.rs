@@ -39,6 +39,10 @@ pub struct SYSTEMTIME {
 
 #[link(name = "kernel32")]
 extern "system" {
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn GetCurrentThread() -> HANDLE;
+    /// Created, ended, kernel and user time in 100 ns.
+    pub fn GetThreadTimes(t: HANDLE, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> BOOL;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
     pub fn GetLastError() -> u32;
     pub fn GetDriveTypeW(root: *const u16) -> u32;
@@ -308,6 +312,7 @@ pub const SW_SHOW: i32 = 5;
 pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_SHOWNORMAL: i32 = 1;
 pub const SW_RESTORE: i32 = 9;
+pub const SWP_NOMOVE: u32 = 0x0002;
 pub const SWP_NOZORDER: u32 = 0x0004;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
 
@@ -538,12 +543,20 @@ extern "system" {
     pub fn RegOpenKeyExW(k: HKEY, sub: *const u16, opt: u32, sam: u32, out: *mut HKEY) -> i32;
     pub fn RegQueryValueExW(k: HKEY, name: *const u16, res: *mut u32, typ: *mut u32, data: *mut u8, n: *mut u32) -> i32;
     pub fn RegCloseKey(k: HKEY) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn RegEnumKeyExW(k: HKEY, i: u32, name: *mut u16, n: *mut u32, res: *mut u32, class: *mut u16, nc: *mut u32, time: *mut u64) -> i32;
 }
 
 #[link(name = "dwmapi")]
 extern "system" {
+    pub fn DwmFlush() -> i32;
     pub fn DwmSetWindowAttribute(h: HWND, attr: u32, v: *const c_void, n: u32) -> i32;
 }
+
+/// Windows 11: colours of the title bar (COLORREF), or its own.
+pub const DWMWA_CAPTION_COLOR: u32 = 35;
+pub const DWMWA_TEXT_COLOR: u32 = 36;
+pub const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 
 /// COLORREF from r, g, b.
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -571,10 +584,74 @@ pub fn light_theme() -> bool {
     reg_dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme").is_none_or(|v| v != 0)
 }
 
-/// The Windows accent colour (COLORREF), if set.
-pub fn accent_color() -> Option<u32> {
-    // AccentColor is ABGR, so the low three bytes are the COLORREF directly (R in the lowest).
-    reg_dword(r"Software\Microsoft\Windows\DWM", "AccentColor").map(|v| v & 0x00FF_FFFF)
+/// Whether the taskbar is light (it has a switch of its own; light when it cannot be read).
+pub fn light_taskbar() -> bool {
+    reg_dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme").is_none_or(|v| v != 0)
+}
+
+/// The text values `value` in all subkeys of an HKCU key.
+pub fn reg_texts_below(key: &str, value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut k: HKEY = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, ws(key).as_ptr(), 0, KEY_READ, &mut k) != 0 {
+            return out;
+        }
+        let none = std::ptr::null_mut;
+        for i in 0..4096 {
+            let mut name = [0u16; 256];
+            let mut n = 255u32;
+            if RegEnumKeyExW(k, i, name.as_mut_ptr(), &mut n, none(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                break;
+            }
+            let mut sub: HKEY = 0;
+            if RegOpenKeyExW(k, name.as_ptr(), 0, KEY_READ, &mut sub) != 0 {
+                continue;
+            }
+            let mut text = [0u16; 1024];
+            let (mut typ, mut bytes) = (0u32, 2046u32);
+            if RegQueryValueExW(sub, ws(value).as_ptr(), none(), &mut typ, text.as_mut_ptr() as *mut u8, &mut bytes) == 0 && typ == 1 {
+                let len = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+                out.push(String::from_utf16_lossy(&text[..len]));
+            }
+            RegCloseKey(sub);
+        }
+        RegCloseKey(k);
+    }
+    out
+}
+
+/// What GetTextMetricsW tells about the selected font.
+#[repr(C)]
+#[derive(Default)]
+pub struct TEXTMETRICW {
+    pub tmHeight: i32,
+    pub tmAscent: i32,
+    pub tmDescent: i32,
+    pub tmInternalLeading: i32,
+    pub tmExternalLeading: i32,
+    pub tmAveCharWidth: i32,
+    pub tmMaxCharWidth: i32,
+    pub tmWeight: i32,
+    pub tmOverhang: i32,
+    pub tmDigitizedAspectX: i32,
+    pub tmDigitizedAspectY: i32,
+    pub tmFirstChar: u16,
+    pub tmLastChar: u16,
+    pub tmDefaultChar: u16,
+    pub tmBreakChar: u16,
+    pub tmItalic: u8,
+    pub tmUnderlined: u8,
+    pub tmStruckOut: u8,
+    pub tmPitchAndFamily: u8,
+    pub tmCharSet: u8,
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    pub fn GetTextMetricsW(dc: HDC, m: *mut TEXTMETRICW) -> BOOL;
+    pub fn CreateSolidBrush(c: u32) -> HGDIOBJ;
+    pub fn ExcludeClipRect(dc: HDC, l: i32, t: i32, r: i32, b: i32) -> i32;
 }
 
 // --- Tray icon with a balloon, window snapshot through PrintWindow ---
@@ -627,10 +704,84 @@ extern "system" {
     pub fn IsWindowVisible(h: HWND) -> BOOL;
 }
 
+// --- Growing with an opened list ---
+/// The user takes the window border or the title: dragging starts.
+pub const WM_ENTERSIZEMOVE: u32 = 0x0231;
+pub const VK_TAB: usize = 0x09;
+pub const VK_SPACE: usize = 0x20;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+#[repr(C)]
+struct MONITORINFO {
+    cbSize: u32,
+    rcMonitor: RECT,
+    rcWork: RECT,
+    dwFlags: u32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn IsZoomed(h: HWND) -> BOOL;
+    fn MonitorFromWindow(h: HWND, flags: u32) -> isize;
+    fn GetMonitorInfoW(m: isize, info: *mut MONITORINFO) -> BOOL;
+}
+
+/// The screen of the window without the taskbar.
+pub fn work_area(h: HWND) -> Option<RECT> {
+    let mut m = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, rcMonitor: RECT::default(), rcWork: RECT::default(), dwFlags: 0 };
+    unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m) != 0 }.then_some(m.rcWork)
+}
+
 // --- Tray menu, TaskbarCreated, message boxes ---
 pub const MF_STRING: u32 = 0;
 pub const MF_GRAYED: u32 = 1;
 pub const MF_CHECKED: u32 = 8;
+pub const MF_OWNERDRAW: u32 = 0x100;
+pub const MIM_BACKGROUND: u32 = 2;
+pub const MIM_APPLYTOSUBMENUS: u32 = 0x8000_0000;
+pub const WM_MEASUREITEM: u32 = 0x002C;
+pub const WM_DRAWITEM: u32 = 0x002B;
+pub const WM_MENUCHAR: u32 = 0x0120;
+pub const ODT_MENU: u32 = 1;
+pub const ODS_SELECTED: u32 = 1;
+/// Answers to WM_MENUCHAR (the high word; the index of the item in the low word).
+pub const MNC_EXECUTE: isize = 2;
+pub const MNC_SELECT: isize = 3;
+
+#[repr(C)]
+#[derive(Default)]
+pub struct MENUINFO {
+    pub cbSize: u32,
+    pub fMask: u32,
+    pub dwStyle: u32,
+    pub cyMax: u32,
+    pub hbrBack: HGDIOBJ,
+    pub dwContextHelpID: u32,
+    pub dwMenuData: usize,
+}
+
+#[repr(C)]
+pub struct MEASUREITEMSTRUCT {
+    pub CtlType: u32,
+    pub CtlID: u32,
+    pub itemID: u32,
+    pub itemWidth: u32,
+    pub itemHeight: u32,
+    pub itemData: usize,
+}
+
+#[repr(C)]
+pub struct DRAWITEMSTRUCT {
+    pub CtlType: u32,
+    pub CtlID: u32,
+    pub itemID: u32,
+    pub itemAction: u32,
+    pub itemState: u32,
+    pub hwndItem: HWND,
+    pub hDC: HDC,
+    pub rcItem: RECT,
+    pub itemData: usize,
+}
 pub const MF_POPUP: u32 = 0x10;
 pub const MF_SEPARATOR: u32 = 0x800;
 /// Right click (or Shift+F10, then lParam is -1) in a window.
@@ -658,7 +809,12 @@ pub const IDYES: i32 = 6;
 #[link(name = "user32")]
 extern "system" {
     pub fn RegisterWindowMessageW(name: *const u16) -> u32;
+    /// Drawing objects (flag 0) the process holds.
+    pub fn GetGuiResources(process: HANDLE, flags: u32) -> u32;
     pub fn CreatePopupMenu() -> HMENU;
+    pub fn SetMenuInfo(m: HMENU, info: *const MENUINFO) -> BOOL;
+    pub fn GetMenuItemCount(m: HMENU) -> i32;
+    pub fn GetMenuState(m: HMENU, item: u32, flags: u32) -> u32;
     pub fn AppendMenuW(m: HMENU, flags: u32, id: usize, text: *const u16) -> BOOL;
     pub fn DestroyMenu(m: HMENU) -> BOOL;
     pub fn TrackPopupMenu(m: HMENU, flags: u32, x: i32, y: i32, reserved: i32, h: HWND, rc: *const RECT) -> BOOL;

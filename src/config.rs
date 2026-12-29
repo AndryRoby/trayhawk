@@ -22,6 +22,30 @@ pub enum ThemeSetting {
     Dark,
 }
 
+/// How the windows are drawn ("look"), independent of light and dark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Look {
+    /// Yellow only on the bars and in the sign. Also the look of settings written before 0.4.0, which have none.
+    #[default]
+    Calm,
+    /// A yellow header with the hawk, large numbers.
+    Classic,
+    /// The whole left panel in yellow or ink; an account that runs out is an inverted card.
+    Bold,
+}
+
+impl Look {
+    pub const ALL: [Look; 3] = [Look::Calm, Look::Classic, Look::Bold];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Look::Calm => "calm",
+            Look::Classic => "classic",
+            Look::Bold => "bold",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AccountKind {
     /// Paid by a Claude subscription: usage limits, costs shown as the API equivalent.
@@ -133,6 +157,7 @@ pub enum LimitsDetail {
 pub struct Config {
     pub language: LangSetting,
     pub theme: ThemeSetting,
+    pub look: Look,
     pub accounts: Vec<AccountConfig>,
     pub extra_dirs: Vec<PathBuf>,
     pub default_name: String,
@@ -184,6 +209,7 @@ impl Default for Config {
         Config {
             language: LangSetting::Auto,
             theme: ThemeSetting::Auto,
+            look: Look::Calm,
             accounts: Vec::new(),
             extra_dirs: Vec::new(),
             default_name: "{folder}".into(),
@@ -253,6 +279,9 @@ pub fn parse_with(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Co
             _ => return Err("theme: expected \"auto\", \"light\" or \"dark\"".into()),
         };
     }
+    // a look this version does not know (a newer version, a typing error) is not worth losing all other settings: Calm
+    let look = root.get("look").s().map(|s| s.trim().to_lowercase());
+    c.look = Look::ALL.into_iter().find(|l| Some(l.name()) == look.as_deref()).unwrap_or_default();
     if let Some(v) = present(&root, "accounts") {
         let J::Arr(list) = v else { return Err("accounts: expected an array".into()) };
         for (i, a) in list.iter().enumerate() {

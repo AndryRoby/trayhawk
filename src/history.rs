@@ -332,7 +332,7 @@ x,seven_day,5,\n\
         assert!((w[0].percent - 4.0).abs() < 1e-9 && w[0].per_3h.is_some_and(|p| (p - 1.0).abs() < 1e-9), "{:?}", w[0]);
         // the start of the new week (0 %) is the first point of the 24 h pace
         assert!(w[0].per_24h.is_some_and(|p| (p - 1.0).abs() < 1e-9), "{:?}", w[0]);
-        assert_eq!(w[0].pace.map(|p| p.1), Some(PaceBasis::Day));
+        assert_eq!(w[0].pace.map(|p| p.1), Some(PaceBasis::ThreeHours));
         assert_eq!(w[1].key, WindowKey::Model("Fable".into()));
         assert_eq!(w[1].percent, 0.0);
     }

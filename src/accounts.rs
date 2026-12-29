@@ -34,6 +34,9 @@ pub struct Account {
     pub limits: Limits,
     /// In config.json but without a `projects` folder yet (just added, not signed in): shown at once as "No sessions yet".
     pub is_new: bool,
+    /// Claude Code keeps a sign-in in this folder: `.credentials.json` exists. TrayHawk asks only whether the file is
+    /// there and never opens it. False for API accounts.
+    pub signed_in: bool,
 }
 
 impl Account {
@@ -55,6 +58,7 @@ impl Account {
             limits_key: name.into(),
             limits: Limits::default(),
             is_new: false,
+            signed_in: false,
         }
     }
     pub fn is_api(&self) -> bool {
@@ -223,13 +227,17 @@ pub fn find_accounts_with(home: Option<&Path>, env_config_dir: Option<&Path>, cf
         let name_t = ac.name.as_deref().unwrap_or(&cfg.default_name);
         let key_t = ac.limits_key.as_deref().unwrap_or(&cfg.default_limits_key);
         let api = ac.kind == AccountKind::Api;
-        // the e-mail is personal data: read only when a template asks for it, and never for API accounts
-        let mail = if !api && (name_t.contains("{email}") || key_t.contains("{email}")) { email(&email_file(home, &dir)) } else { None };
+        // the e-mail is personal data: read only when a template of the folder or a default one asks for it (a folder with
+        // its own plain name then still counts as the same account as another folder), and never for API accounts
+        let wanted = [name_t, key_t, &cfg.default_name, &cfg.default_limits_key].iter().any(|t| t.contains("{email}"));
+        let mail = if !api && wanted { email(&email_file(home, &dir)) } else { None };
         let name = render_template(name_t, &folder, mail.as_deref(), None);
         let limits_key = render_template(key_t, &folder, mail.as_deref(), Some(&name));
         // the key above keeps the plain value; only the shown name of the unnamed main folder is translated
         let name = if name == DEFAULT_ACCOUNT_NAME { crate::i18n::tr(crate::i18n::Key::AccountDefault).to_string() } else { name };
+        let signed_in = !api && dir.join(".credentials.json").is_file();
         out.push(Account {
+            signed_in,
             id: fingerprint(&dir),
             dir,
             folder,
@@ -259,6 +267,101 @@ pub fn display_order(accounts: &[Account], last_activity: &[Option<i64>], indexe
     } else {
         indexes.sort_by_key(|&i| (accounts[i].order, std::cmp::Reverse(last_activity.get(i).copied().flatten().unwrap_or(0))));
     }
+}
+
+/// One subscription in the tray tip and in "Number shows" of the settings: every folder signed in to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageChoice {
+    /// What the button and the tip say; no two choices say the same.
+    pub label: String,
+    /// The value for `tray_usage_account`: the limits key, or the folder path when another choice has the same key.
+    pub value: String,
+    /// Indexes of its folders in the accounts, the first one gives the label.
+    pub members: Vec<usize>,
+    /// Lower-case values of `tray_usage_account` that mean this choice (keys, names and paths of all its folders).
+    also: Vec<String>,
+}
+
+/// Whether two folders are signed in to the same subscription: the same e-mail, or the same limits key where an e-mail is
+/// not known. API accounts are always separate.
+pub fn same_account(a: &Account, b: &Account) -> bool {
+    let email = |u: &Account| u.email.as_ref().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+    !a.is_api()
+        && !b.is_api()
+        && match (email(a), email(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => a.limits_key.to_lowercase() == b.limits_key.to_lowercase(),
+        }
+}
+
+/// The accounts in groups of the same subscription, in the given order; a group stands where its first folder stands.
+pub fn group_accounts(accounts: &[Account], order: impl IntoIterator<Item = usize>) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        match groups.iter_mut().find(|g| g.iter().any(|&m| same_account(&accounts[m], &accounts[i]))) {
+            Some(g) => g.push(i),
+            None => groups.push(vec![i]),
+        }
+    }
+    groups
+}
+
+/// The subscriptions worth a choice, in the order of the settings (activity does not move them). A folder without a
+/// sign-in and without a known week (an API key only, signed out, a leftover) is left out. Folders of one e-mail, or of
+/// one limits key where an e-mail is not known, are one choice. Equal names are told apart by the part of the e-mail
+/// before the @, then by the whole e-mail, then by the folder.
+pub fn usage_choices(accounts: &[Account], has_week: &dyn Fn(&Account) -> bool, manual: bool) -> Vec<UsageChoice> {
+    let mut order: Vec<usize> = (0..accounts.len()).collect();
+    display_order(accounts, &[], &mut order, manual);
+    let groups = group_accounts(accounts, order.into_iter().filter(|&i| !accounts[i].is_api() && (accounts[i].signed_in || has_week(&accounts[i]))));
+    let path = |i: usize| accounts[i].dir.display().to_string();
+    // one name for each choice: the ones that collide move to their next, longer name until nothing collides
+    let label = |i: usize, level: usize| {
+        let a = &accounts[i];
+        match (level, a.email.as_deref()) {
+            (1, Some(e)) => e.split('@').next().filter(|u| !u.is_empty()).unwrap_or(e).to_string(),
+            (2, Some(e)) => e.to_string(),
+            (3, _) => a.dir_name(),
+            (4, _) => path(i),
+            _ => a.name.clone(),
+        }
+    };
+    let mut levels = vec![0usize; groups.len()];
+    let labels = loop {
+        let now: Vec<String> = groups.iter().zip(&levels).map(|(g, &l)| label(g[0], l)).collect();
+        let low: Vec<String> = now.iter().map(|s| s.to_lowercase()).collect();
+        let mut moved = false;
+        for k in 0..low.len() {
+            if levels[k] < 4 && low.iter().filter(|s| **s == low[k]).count() > 1 {
+                levels[k] += 1;
+                moved = true;
+            }
+        }
+        if !moved {
+            break now;
+        }
+    };
+    let key = |g: &[usize]| accounts[g[0]].limits_key.to_lowercase();
+    let mut out = Vec::new();
+    for (g, label) in groups.iter().zip(labels) {
+        let shared = groups.iter().filter(|o| key(o) == key(g)).count() > 1;
+        let also = g.iter().flat_map(|&m| [accounts[m].limits_key.to_lowercase(), accounts[m].name.to_lowercase(), normalize_dir(&accounts[m].dir)]).collect();
+        out.push(UsageChoice { label, value: if shared { path(g[0]) } else { accounts[g[0]].limits_key.clone() }, members: g.clone(), also });
+    }
+    out
+}
+
+/// The choice `tray_usage_account` means: by its exact value first, then by any key, name or folder of its members.
+pub fn find_usage_choice(choices: &[UsageChoice], setting: &str) -> Option<usize> {
+    let s = setting.trim().to_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let by = |f: &dyn Fn(&UsageChoice) -> bool| choices.iter().position(f);
+    by(&|c| c.value.to_lowercase() == s).or_else(|| by(&|c| c.also.contains(&s))).or_else(|| {
+        let looks_like_path = s.contains(['\\', '/']);
+        looks_like_path.then(|| normalize_dir(Path::new(&s))).and_then(|p| by(&|c| c.also.contains(&p)))
+    })
 }
 
 /// Why a short account name (Add account…) was refused.
@@ -506,6 +609,123 @@ mod tests {
         display_order(&accounts, &[Some(10), Some(50), Some(99)], &mut idx, false);
         assert_eq!(idx, vec![1, 0, 2]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn signed_in_only_asks_whether_the_file_exists() {
+        let root = temp_dir("signed-in");
+        let home = root.join("home");
+        for d in [".claude", ".claude-key", ".claude-out"] {
+            account_dir(&home.join(d));
+        }
+        // not even JSON: the file is never read
+        std::fs::write(home.join(".claude").join(".credentials.json"), [0xffu8, 0]).unwrap();
+        std::fs::write(home.join(".claude-key").join(".credentials.json"), "x").unwrap();
+        let cfg = config(&format!(r#"{{"accounts":[{{"path":{},"kind":"api"}}]}}"#, js(&home.join(".claude-key"))));
+        let v = find_accounts_with(Some(&home), None, &cfg, &mut |_| None);
+        let by = |d: &str| v.iter().find(|a| a.dir_name() == d).unwrap().signed_in;
+        assert_eq!((by(".claude"), by(".claude-key"), by(".claude-out")), (true, false, false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plain_name_and_default_email_template_make_one_choice() {
+        let root = temp_dir("plain-name");
+        let home = root.join("home");
+        for d in [".claude", ".claude-cli", ".claude-key"] {
+            account_dir(&home.join(d));
+            std::fs::write(home.join(d).join(".credentials.json"), "x").unwrap();
+        }
+        let cfg = config(&format!(
+            r#"{{"default_name":"{{email}}","default_limits_key":"{{email}}","accounts":[{{"path":{},"name":"Main","limits_key":"main"}},{{"path":{},"kind":"api"}}]}}"#,
+            js(&home.join(".claude")),
+            js(&home.join(".claude-key")),
+        ));
+        let mut read = 0;
+        let v = find_accounts_with(Some(&home), None, &cfg, &mut |_| {
+            read += 1;
+            Some("alice@example.com".into())
+        });
+        assert_eq!(read, 2, "never for the API account");
+        let c = usage_choices(&v, &|_: &Account| false, false);
+        assert_eq!(c.iter().map(|c| (c.label.as_str(), c.value.as_str())).collect::<Vec<_>>(), [("Main", "main")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn choice_account(folder: &str, name: &str, key: &str, email: Option<&str>, signed_in: bool) -> Account {
+        let mut a = Account::sample(&format!("C:\\Users\\Alice\\{folder}"), name);
+        (a.limits_key, a.email, a.signed_in) = (key.into(), email.map(String::from), signed_in);
+        a
+    }
+
+    #[test]
+    fn usage_choices_one_per_subscription() {
+        // 17 folders as on a busy PC: three subscriptions, two of them in more folders, the rest API keys and leftovers
+        let (main, second, third) = (Some("alice@example.com"), Some("bob@example.com"), Some("carol.b@example.com"));
+        let mut v = vec![
+            choice_account(".claude", "main", "main", main, true),
+            choice_account(".claude-cli", "alice", "alice", Some("Alice@Example.com"), true),
+            choice_account(".claude-old", "alice", "alice", main, false),
+            choice_account(".claude-key1-x", "alice", "alice", main, false),
+            choice_account(".claude-bob", "bob", "bob", second, true),
+            choice_account(".claude-carol", "carol.b", "carol.b", third, true),
+        ];
+        for k in 0..10 {
+            v.push(choice_account(&format!(".claude-key2-job{k}"), &format!("api2-job{k}"), &format!("api2-job{k}"), None, false));
+        }
+        let mut api = choice_account(".claude-key", "API", "API", None, false);
+        api.kind = AccountKind::Api;
+        v.push(api);
+        // a leftover of a known e-mail shares its week: still the same choice
+        let has_week = |a: &Account| a.email.is_some();
+        let c = usage_choices(&v, &has_week, false);
+        assert_eq!(c.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["main", "bob", "carol.b"]);
+        assert_eq!(c.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), ["main", "bob", "carol.b"]);
+        assert_eq!(c[0].members, [0, 1, 2, 3]);
+        // a setting that names another folder of the same subscription still finds its choice
+        assert_eq!(find_usage_choice(&c, "ALICE"), Some(0));
+        assert_eq!(find_usage_choice(&c, " Bob "), Some(1));
+        assert_eq!(find_usage_choice(&c, "c:/users/alice/.claude-carol/"), Some(2));
+        assert_eq!((find_usage_choice(&c, "api2-job1"), find_usage_choice(&c, " ")), (None, None));
+        // a folder that signs in later, or whose week is known from a CSV file, shows up by itself
+        v[6].signed_in = true;
+        assert_eq!(usage_choices(&v, &has_week, false).len(), 4);
+        v[6].signed_in = false;
+        assert_eq!(usage_choices(&v, &|a: &Account| a.limits_key == "api2-job3", false).len(), 4);
+        assert!(usage_choices(&[], &has_week, false).is_empty());
+    }
+
+    #[test]
+    fn usage_choices_tell_equal_names_apart() {
+        let labels = |v: &[Account]| usage_choices(v, &|_: &Account| true, false).into_iter().map(|c| c.label).collect::<Vec<_>>();
+        // the same name from the settings: the part before the @
+        let v =
+            [choice_account(".claude", "Work", "a", Some("alice@example.com"), true), choice_account(".claude-b", "work", "b", Some("bob@example.com"), true)];
+        assert_eq!(labels(&v), ["alice", "bob"]);
+        // the same part before the @ on two servers: the whole address; the setting then holds the folder, not the address
+        let v = [
+            choice_account(".claude", "alice", "alice", Some("alice@example.com"), true),
+            choice_account(".claude-b", "alice", "alice", Some("alice@example.org"), true),
+            choice_account(".claude-c", "carol", "carol", None, true),
+        ];
+        assert_eq!(labels(&v), ["alice@example.com", "alice@example.org", "carol"]);
+        let c = usage_choices(&v, &|_: &Account| true, false);
+        assert_eq!((c[1].value.as_str(), c[2].value.as_str()), ("C:\\Users\\Alice\\.claude-b", "carol"));
+        assert_eq!((0..3).map(|k| find_usage_choice(&c, &c[k].value)).collect::<Vec<_>>(), [Some(0), Some(1), Some(2)]);
+        // no e-mail known: the folder; the same folder name in two places: the path
+        let mut v = [choice_account(".claude-a", "Work", "a", None, true), choice_account(".claude-b", "Work", "b", None, true)];
+        assert_eq!(labels(&v), [".claude-a", ".claude-b"]);
+        v[1].dir = PathBuf::from("D:\\cc\\.claude-a");
+        assert_eq!(labels(&v), ["C:\\Users\\Alice\\.claude-a", "D:\\cc\\.claude-a"]);
+        // one limits key without an e-mail is one subscription; the activity never moves the buttons, `order` does
+        let mut v = [
+            choice_account(".claude-a", "A", "k", None, true),
+            choice_account(".claude-b", "B", "K", None, true),
+            choice_account(".claude-c", "C", "c", None, true),
+        ];
+        assert_eq!(labels(&v), ["A", "C"]);
+        v[2].order = -1;
+        assert_eq!(labels(&v), ["C", "A"]);
     }
 
     #[test]

@@ -69,9 +69,17 @@ fn main() {
                 .and_then(|_| draw::save_bmp(&dir.join("tray-icons-fallback.bmp"), &fpx, fw, fh))
                 .and_then(|_| {
                     // the README picture: one large icon of each colour on a dark and on a light taskbar
+                    use trayhawk::config::Look;
                     use trayhawk::pace::IconColor::{Gray, Green, Orange, Red};
-                    for (name, under) in [("tray-row-dark.bmp", 0x1C_1C1C), ("tray-row-light.bmp", 0xF3_F3F3)] {
-                        let (px, w, h) = trayhawk::tray_icon::row(96, 32, &[(41.0, Green), (88.0, Orange), (97.0, Red), (63.0, Gray)], under);
+                    for (name, under, look) in [
+                        ("tray-row-dark.bmp", 0x1C_1C1C, Look::Classic),
+                        ("tray-row-light.bmp", 0xF3_F3F3, Look::Classic),
+                        ("tray-row-dark-bold.bmp", 0x1C_1C1C, Look::Bold),
+                        ("tray-row-light-bold.bmp", 0xF3_F3F3, Look::Bold),
+                    ] {
+                        let icons = [(41.0, Green), (88.0, Orange), (97.0, Red), (63.0, Gray)]
+                            .map(|(p, c)| (p, trayhawk::tray_icon::paint(c, look, under > 0x80_0000)));
+                        let (px, w, h) = trayhawk::tray_icon::row(96, 32, &icons, under);
                         draw::save_bmp(&dir.join(name), &px, w, h)?;
                     }
                     Ok(())
@@ -259,6 +267,7 @@ fn main() {
         } else {
             None
         },
+        look: value(&args, "--look").and_then(|v| config::Look::ALL.into_iter().find(|l| l.name() == v)),
         session: value(&args, "--session"),
         row: value(&args, "--row"),
         tray_only: args.iter().any(|a| a == "--tray"),

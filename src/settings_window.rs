@@ -3,10 +3,12 @@
 // at once into config.json through crate::config_write (one edit on the file as it is on disk); the main window reloads
 // the file by its change time. In the demo the edits only change a copy in memory. Layout and hit testing are in
 // crate::settings_model; this file only draws and handles messages.
-use crate::config::{self, AccountKind, AccountOrder, Config, LangSetting, LimitsDetail, ThemeSetting, TrayIcon};
+use crate::accounts::{find_usage_choice, UsageChoice};
+use crate::config::{self, AccountKind, AccountOrder, Config, LangSetting, LimitsDetail, Look, ThemeSetting, TrayIcon};
 use crate::config_write::{self, ConfigEdit};
-use crate::draw::{self, Canvas, Font, Rect, Theme};
+use crate::draw::{self, Canvas, Font, Rect, Theme, INK, YELLOW};
 use crate::ffi::*;
+use crate::hawk::{self, Art};
 use crate::i18n::{self, Key};
 use crate::json::J;
 use crate::search::{EditKey, LineEdit};
@@ -73,6 +75,9 @@ struct Fonts {
     bold: Font,
     small: Font,
     icons: Font,
+    /// The numbers in the pictures of the looks.
+    tiny: Font,
+    number: Font,
 }
 
 impl Fonts {
@@ -84,6 +89,8 @@ impl Fonts {
             bold: Font::new(p(14.0), FW_SEMIBOLD),
             small: Font::new(p(12.0), FW_NORMAL),
             icons: draw::icon_font(p(14.0), false),
+            tiny: Font::new(p(9.0), FW_BOLD),
+            number: Font::display(p(19.0), FW_BOLD),
         }
     }
 }
@@ -98,6 +105,10 @@ struct Win {
     error: Option<String>,
     startup: bool,
     focus: Option<Ctl>,
+    /// The control Tab has reached (a text field is edited at once and is in `focus` instead).
+    key_focus: Option<Ctl>,
+    /// Space has pressed a control: its character does not belong to the field that just opened.
+    eat_space: bool,
     edit: LineEdit,
     add_text: String,
     high_surrogate: Option<u16>,
@@ -124,7 +135,7 @@ struct Win {
     loaded: Option<Vec<u8>>,
     /// The subscription accounts the usage icon can show: (name, limits key), from the main window (without it the
     /// subscription rows, by name).
-    usage: Vec<(String, String)>,
+    usage: Vec<UsageChoice>,
 }
 
 /// The other cards moving aside while a card is dragged.
@@ -183,6 +194,9 @@ enum Action {
     /// A handle pressed while a changed field was open: save the field, then press the handle of the account in
     /// `PathBuf` (at client y).
     EditThenDrag(Vec<ConfigEdit>, PathBuf, i32),
+    /// Tab left a changed field: save it, then go to the control in the account row of this folder (the save may have moved
+    /// the rows).
+    EditThenFocus(Vec<ConfigEdit>, Ctl, Option<PathBuf>),
     /// Add account… with a checked name: create the folder, open the terminal, then save.
     CreateAccount(String),
     /// Open Claude Code with the account of this folder.
@@ -202,6 +216,8 @@ impl Win {
             error: None,
             startup: false,
             focus: None,
+            key_focus: None,
+            eat_space: false,
             edit: LineEdit::default(),
             add_text: String::new(),
             high_surrogate: None,
@@ -229,18 +245,21 @@ impl Win {
         (v * self.ctx.scale).round() as i32
     }
 
+    /// The colours of the main window; without it those of the settings.
     fn theme(&self) -> Theme {
-        let base = crate::window::main_theme().unwrap_or(self.ctx.theme);
-        match self.config.theme {
-            ThemeSetting::Auto => base,
-            ThemeSetting::Light if base.dark => Theme::new(false, Some(base.accent)),
-            ThemeSetting::Dark if !base.dark => Theme::new(true, Some(base.accent)),
-            _ => base,
-        }
+        crate::window::main_theme().unwrap_or_else(|| {
+            let dark = match self.config.theme {
+                ThemeSetting::Auto => self.ctx.theme.dark,
+                ThemeSetting::Light => false,
+                ThemeSetting::Dark => true,
+            };
+            Theme::new(dark, self.config.look)
+        })
     }
 
     /// Reads the settings again (after every change) and the state of each account.
     fn reload(&mut self) {
+        let kept = self.focused_accounts();
         // rows of another list: a drag of the old one ends
         self.drag = None;
         self.shift_anim = None;
@@ -303,18 +322,25 @@ impl Win {
             self.startup = startup::startup_dir().is_some_and(|d| startup::is_enabled_in(&d));
         }
         self.rows = rows;
-        self.sort_rows();
-        self.usage = crate::window::usage_accounts()
-            .unwrap_or_else(|| self.rows.iter().filter(|r| r.kind == AccountKind::Subscription).map(|r| (r.shown.clone(), r.shown.clone())).collect());
+        self.order_rows();
+        self.restore_focus(kept);
+        // without the main window nothing is known about sign-ins: every subscription row is a choice
+        self.usage = crate::window::usage_choices().unwrap_or_else(|| {
+            let accounts: Vec<_> = self
+                .rows
+                .iter()
+                .filter(|r| r.kind == AccountKind::Subscription)
+                .map(|r| crate::accounts::Account::sample(&r.dir.display().to_string(), &r.shown))
+                .collect();
+            crate::accounts::usage_choices(&accounts, &|_| true, false)
+        });
     }
 
-    /// The chosen "Number shows" choice: 0 = the highest week, k = the k-th usage account (by its limits key, then its
-    /// name, any case, as crate::pace::pick_usage_account); None when the setting names no listed account.
+    /// The chosen "Number shows" choice: 0 = the highest week, k = the k-th subscription (find_usage_choice, as the tray
+    /// icon does); None when the setting names no listed account.
     fn usage_choice(&self) -> Option<usize> {
         let Some(s) = self.config.tray_usage_account.as_deref() else { return Some(0) };
-        let s = s.to_lowercase();
-        let by = |key: bool| self.usage.iter().position(|(n, k)| (if key { k } else { n }).to_lowercase() == s);
-        by(true).or_else(|| by(false)).map(|i| i + 1)
+        find_usage_choice(&self.usage, s).map(|i| i + 1)
     }
 
     fn manual(&self) -> bool {
@@ -324,6 +350,29 @@ impl Win {
     /// Rows in the order the user edits: your own order by `order` (folders without it last), the automatic one as the
     /// main window shows it (without the main window: as in config.json).
     fn sort_rows(&mut self) {
+        let kept = self.focused_accounts();
+        self.order_rows();
+        self.restore_focus(kept);
+    }
+
+    /// The accounts of the field being edited and of the control with the keyboard focus.
+    fn focused_accounts(&self) -> [Option<PathBuf>; 2] {
+        [self.focus, self.key_focus].map(|c| c.and_then(Ctl::row).and_then(|i| self.rows.get(i)).map(|r| r.dir.clone()))
+    }
+
+    /// After the rows changed: both stay with their account wherever it stands now; without it they end, so a typed name
+    /// or a pressed key never reaches another account.
+    fn restore_focus(&mut self, kept: [Option<PathBuf>; 2]) {
+        let norm = crate::accounts::normalize_dir;
+        let place = |c: Option<Ctl>, dir: &Option<PathBuf>| match (c, dir) {
+            (Some(c), Some(d)) => self.rows.iter().position(|r| norm(&r.dir) == norm(d)).map(|k| c.in_row(k)),
+            (Some(c), None) if c.row().is_some() => None,
+            (c, _) => c,
+        };
+        (self.focus, self.key_focus) = (place(self.focus, &kept[0]), place(self.key_focus, &kept[1]));
+    }
+
+    fn order_rows(&mut self) {
         let norm = crate::accounts::normalize_dir;
         if self.manual() {
             self.rows.sort_by_key(|r| r.order.unwrap_or(i64::MAX));
@@ -562,7 +611,7 @@ impl Win {
             _ => self.add_text.clone(),
         };
         self.focus = Some(c);
-        self.edit = LineEdit { caret: text.chars().count(), text };
+        self.edit = LineEdit { caret: text.chars().count(), text, all: false };
     }
 
     fn add_path(&mut self) -> Action {
@@ -644,7 +693,92 @@ impl Win {
         self.rows.iter().any(|r| norm(&r.dir) == norm(&dir)).then(|| crate::launch::AddError::Exists(format!("%USERPROFILE%\\.claude-{name}")).message_in(lang))
     }
 
+    /// Tab and Shift+Tab: the next control, scrolled into view; a text field is edited at once. Leaving a field saves it.
+    fn tab(&mut self, back: bool) -> Action {
+        let from = self.focus.or(self.key_focus);
+        let saved = if self.focus.is_some() { self.commit() } else { Action::None };
+        if self.focus.is_some() {
+            // the value is wrong: the field stays
+            return saved;
+        }
+        let order = self.layout.tab_order();
+        let n = order.len();
+        if n == 0 {
+            return Action::None;
+        }
+        let next = match from.and_then(|f| order.iter().position(|c| *c == f)) {
+            Some(i) if back => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None if back => n - 1,
+            None => 0,
+        };
+        let c = order[next];
+        if let Action::Edit(e) = saved {
+            let dir = c.row().and_then(|i| self.rows.get(i)).map(|r| r.dir.clone());
+            return Action::EditThenFocus(e, c, dir);
+        }
+        self.go_to(c);
+        Action::Redraw
+    }
+
+    /// Gives a control the keyboard focus and scrolls it into view; a text field is edited at once.
+    fn go_to(&mut self, c: Ctl) {
+        self.key_focus = Some(c);
+        self.reveal(c);
+        if matches!(c, Ctl::AccName(_) | Ctl::AccBudget(_) | Ctl::AddPath | Ctl::AddName) {
+            self.key_focus = None;
+            self.start_edit(c);
+            self.edit.select_all();
+        }
+    }
+
+    /// After a save: the control again, in the row its account has now (none when the account is gone).
+    fn go_to_row_of(&mut self, c: Ctl, dir: Option<&std::path::Path>) {
+        let norm = crate::accounts::normalize_dir;
+        match dir {
+            None => self.go_to(c),
+            Some(d) => {
+                if let Some(k) = self.rows.iter().position(|r| norm(&r.dir) == norm(d)) {
+                    self.go_to(c.in_row(k));
+                }
+            }
+        }
+    }
+
+    /// Scrolls so that a control is on the screen.
+    fn reveal(&mut self, c: Ctl) {
+        let Some(r) = self.layout.rect(c) else { return };
+        let margin = self.dp(12.0);
+        if r.y < margin + self.error_bar_h() {
+            self.scroll += r.y - margin - self.error_bar_h();
+        } else if r.y + r.h > self.view_h - margin {
+            self.scroll += r.y + r.h - self.view_h + margin;
+        }
+    }
+
+    /// Enter, Space, Left and Right on the control with the keyboard focus; None when the key is not for it.
+    fn focus_key(&mut self, vk: usize) -> Option<Action> {
+        let c = self.key_focus?;
+        match vk {
+            VK_RETURN | VK_SPACE => {
+                self.eat_space = vk == VK_SPACE;
+                Some(self.activate(c))
+            }
+            VK_LEFT | VK_RIGHT => {
+                let next = self.layout.neighbour(c, vk == VK_RIGHT)?;
+                self.key_focus = Some(next);
+                self.reveal(next);
+                Some(match self.activate(next) {
+                    Action::None => Action::Redraw,
+                    a => a,
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn click(&mut self, x: i32, y: i32) -> Action {
+        self.key_focus = None;
         let hit = self.hit(x, y);
         if self.focus.is_some() && hit != self.focus {
             // a click elsewhere ends editing: a changed name or budget is saved by this click
@@ -670,6 +804,11 @@ impl Win {
             self.drag = Some(model::Drag { row: i, press_y: y + self.scroll, y, active: false });
             return Action::StartDrag;
         }
+        self.activate(c)
+    }
+
+    /// What a click on a control does, or Enter on it.
+    fn activate(&mut self, c: Ctl) -> Action {
         let row = |i: usize| self.rows.get(i);
         match c {
             Ctl::AccName(_) | Ctl::AccBudget(_) | Ctl::AddPath | Ctl::AddName => {
@@ -704,6 +843,7 @@ impl Win {
             Ctl::AddBrowse => Action::Browse,
             Ctl::Lang(l) if l != self.config.language => Action::Edit(vec![ConfigEdit::Language(l)]),
             Ctl::Theme(t) if t != self.config.theme => Action::Edit(vec![ConfigEdit::Theme(t)]),
+            Ctl::Look(l) if l != self.theme().look || l != self.config.look => Action::Edit(vec![ConfigEdit::Look(l)]),
             Ctl::Notify(k) => {
                 let n = self.config.notifications;
                 let on = [n.waiting, n.started, n.finished][k];
@@ -712,7 +852,7 @@ impl Win {
             Ctl::Startup if self.demo_text.is_none() => Action::Startup(!self.startup),
             Ctl::TrayIcon(i) if i != self.config.tray_icon => Action::Edit(vec![ConfigEdit::TrayIcon(i)]),
             Ctl::UsageAccount(k) if Some(k) != self.usage_choice() => {
-                let name = if k == 0 { None } else { self.usage.get(k - 1).map(|(_, key)| key.clone()) };
+                let name = if k == 0 { None } else { self.usage.get(k - 1).map(|c| c.value.clone()) };
                 Action::Edit(vec![ConfigEdit::TrayUsageAccount(name)])
             }
             Ctl::Detail(d) if d != self.config.limits_detail => Action::Edit(vec![ConfigEdit::LimitsDetail(d)]),
@@ -726,6 +866,12 @@ impl Win {
         if vk == VK_ESCAPE && self.drag_cancel() {
             // Esc first ends a drag (without saving), only then it closes the window
             return Action::Redraw;
+        }
+        self.eat_space = false;
+        if self.focus.is_none() {
+            if let Some(a) = self.focus_key(vk) {
+                return a;
+            }
         }
         let Some(f) = self.focus else {
             return match vk {
@@ -770,7 +916,7 @@ impl Win {
     }
 
     fn char(&mut self, unit: u16) -> bool {
-        if self.focus.is_none() {
+        if self.focus.is_none() || (std::mem::take(&mut self.eat_space) && unit == 0x20) {
             return false;
         }
         let units = match (self.high_surrogate.take(), unit) {
@@ -803,6 +949,11 @@ impl Win {
         self.reload();
     }
 
+    /// Whether the last save was one of a look and went through.
+    fn saved_a_look(&self, edits: &[ConfigEdit]) -> bool {
+        self.error.is_none() && edits.iter().any(|e| matches!(e, ConfigEdit::Look(_)))
+    }
+
     /// config.json differs from the copy the rows were built from (changed by hand or by another program).
     fn changed_outside(&self) -> bool {
         match (&self.loaded, &self.ctx.path) {
@@ -824,7 +975,13 @@ impl Win {
 
     fn draw(&self, p: &Canvas, th: &Theme) {
         let f = &self.fonts;
+        let look = th.look;
+        let th = &th.page();
         p.fill(Rect { x: 0, y: 0, w: p.w, h: p.h }, th.background);
+        let head_h = self.draw_page_head(p, look, th.dark);
+        // the texts on the yellow band of the Classic look
+        let band = Theme { text: INK, muted: 0x3D_2F_0B, error: 0x86_12_08, ..*th };
+        let top = if look == Look::Classic { &band } else { th };
         let left = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
         let center = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
         let radius = self.dp(6.0) as f32;
@@ -833,21 +990,24 @@ impl Win {
         let label = |r: Rect, l: Label| {
             match l {
                 Label::Title => {
-                    p.text(&f.title, th.text, i18n::tr(Key::MenuSettings), r, left);
+                    p.text(&f.title, top.text, i18n::tr(Key::MenuSettings), r, left);
                 }
                 Label::Error => {
                     let (text, c) = match &self.error {
-                        Some(e) => (e.as_str(), th.error),
-                        None => (i18n::tr(Key::SetDemo), th.muted),
+                        Some(e) => (e.as_str(), top.error),
+                        None => (i18n::tr(Key::SetDemo), top.muted),
                     };
-                    p.text(&f.small, c, text, r, left);
+                    // nothing is written over the hawk
+                    let w = if look == Look::Calm { r.w } else { r.w.min(p.w - self.dp(238.0) - r.x) };
+                    p.text(&f.small, c, text, Rect { w, ..r }, left);
                 }
                 Label::SectionAccounts => {
                     p.text(&f.bold, th.text, i18n::tr(Key::SetAccounts), r, left);
                 }
                 Label::OrderHint => {
                     let key = if self.manual() { Key::SetOrderManual } else { Key::SetOrderAuto };
-                    p.text(&f.small, th.muted, i18n::tr(key), r, left);
+                    let w = if look == Look::Bold { r.w.min(p.w - self.dp(140.0) - r.x) } else { r.w };
+                    p.text(&f.small, th.muted, i18n::tr(key), Rect { w, ..r }, left);
                 }
                 Label::SectionGeneral => {
                     p.text(&f.bold, th.text, i18n::tr(Key::SetGeneral), r, left);
@@ -855,7 +1015,7 @@ impl Win {
                 Label::Card(i) => {
                     p.round_rect(r, radius, th.panel);
                     // the selected card: a thicker outline in the accent colour (not only a colour change)
-                    let (w, c) = if selected == Some(i) { (line * 2.0, th.accent) } else { (line, th.line) };
+                    let (w, c) = if selected == Some(i) { (line * 2.0, th.outline) } else { (line, th.line) };
                     p.round_rect_outline(r, radius, w, c);
                 }
                 Label::AccPath(i) => {
@@ -869,6 +1029,9 @@ impl Win {
                 }
                 Label::RowTheme => {
                     p.text(&f.text, th.text, i18n::tr(Key::SetAppearance), r, left);
+                }
+                Label::RowLook => {
+                    p.text(&f.text, th.text, i18n::tr(Key::SetLook), r, left);
                 }
                 Label::RowNotify => {
                     p.text(&f.text, th.text, i18n::tr(Key::SetNotifications), r, left);
@@ -898,7 +1061,7 @@ impl Win {
                 Label::SavedNote => {}
                 Label::AddPanel => {
                     p.round_rect(r, radius, th.panel);
-                    p.round_rect_outline(r, radius, line * 2.0, th.accent);
+                    p.round_rect_outline(r, radius, line * 2.0, th.outline);
                 }
                 Label::AddTitle => {
                     p.text(&f.bold, th.text, i18n::tr(Key::AddTitle), r, left);
@@ -927,15 +1090,19 @@ impl Win {
         };
         let field = |r: Rect, c: Ctl, value: &str, placeholder: &str| {
             let focused = self.focus == Some(c);
-            p.round_rect(r, radius, th.background);
+            p.round_rect(r, radius, if look == Look::Bold && c == Ctl::AddPath { th.panel } else { th.field });
             p.round_rect_outline(
                 r,
                 radius,
                 if focused { self.ctx.scale.max(1.0) * 2.0 } else { self.ctx.scale.max(1.0) },
-                if focused { th.accent } else { th.line },
+                if focused { th.outline } else { th.line },
             );
             let inner = Rect { x: r.x + self.dp(10.0), y: r.y, w: r.w - self.dp(20.0), h: r.h };
             let text = if focused { self.edit.text.as_str() } else { value };
+            if focused && self.edit.all {
+                let w = p.text_width(&f.text, text).min(inner.w) + 2;
+                p.fill(Rect { x: inner.x - 1, y: r.y + self.dp(6.0), w, h: r.h - self.dp(12.0) }, th.found);
+            }
             if text.is_empty() {
                 p.text(&f.text, th.faint, placeholder, inner, left);
             } else {
@@ -951,8 +1118,10 @@ impl Win {
             // the text keeps a margin, so a long account name ends with … inside the rounded edge
             let inner = Rect { x: r.x + self.dp(8.0), w: r.w - self.dp(16.0), ..r };
             if on {
-                p.round_rect(r, radius, th.accent);
-                p.text(&f.text, draw::text_on(th.accent), text, inner, center);
+                p.round_rect(r, radius, th.fill);
+                // a word that is only too wide in bold is not cut
+                let font = if p.text_width(&f.bold, text) <= inner.w { &f.bold } else { &f.text };
+                p.text(font, th.on_fill, text, inner, center);
             } else {
                 p.round_rect(r, radius, th.panel);
                 p.round_rect_outline(r, radius, self.ctx.scale.max(1.0), th.line);
@@ -963,18 +1132,23 @@ impl Win {
             let s = self.dp(18.0);
             let b = Rect { x: r.x, y: r.y + (r.h - s) / 2, w: s, h: s };
             if on {
-                p.round_rect(b, self.dp(4.0) as f32, if enabled { th.accent } else { th.faint });
-                p.text(&f.icons, draw::text_on(th.accent), ICON_CHECK, b, center);
+                p.round_rect(b, self.dp(4.0) as f32, if enabled { th.fill } else { th.faint });
+                if !th.dark {
+                    p.round_rect_outline(b, self.dp(4.0) as f32, line, INK);
+                }
+                p.text(&f.icons, if enabled { th.on_fill } else { th.panel }, ICON_CHECK, b, center);
             } else {
                 p.round_rect_outline(b, self.dp(4.0) as f32, self.ctx.scale.max(1.0), th.muted);
             }
             let t = Rect { x: b.x + s + self.dp(8.0), y: r.y, w: r.w - s - self.dp(8.0), h: r.h };
             p.text(&f.text, if enabled { th.text } else { th.faint }, text, t, left);
         };
+        // on the yellow page the small texts are dark brown; a button that is off stays grey
+        let off = if th.bold() && !th.dark { 0x76_76_76 } else { th.faint };
         let button = |r: Rect, text: &str, enabled: bool| {
             p.round_rect(r, radius, th.panel);
             p.round_rect_outline(r, radius, self.ctx.scale.max(1.0), th.line);
-            p.text(&f.text, if enabled { th.text } else { th.faint }, text, r, center);
+            p.text(&f.text, if enabled { th.text } else { off }, text, r, center);
         };
         let demo = self.demo_text.is_some();
         let control = |r: Rect, c: Ctl| match c {
@@ -989,8 +1163,8 @@ impl Win {
             Ctl::AddCreate => {
                 let ok = !demo && self.add_problem().is_none();
                 if ok {
-                    p.round_rect(r, radius, th.accent);
-                    p.text(&f.text, draw::text_on(th.accent), i18n::tr(Key::AddCreate), r, center);
+                    p.round_rect(r, radius, th.fill);
+                    p.text(&f.bold, th.on_fill, i18n::tr(Key::AddCreate), r, center);
                 } else {
                     button(r, i18n::tr(Key::AddCreate), false);
                 }
@@ -1039,6 +1213,7 @@ impl Win {
                 };
                 segment(r, self.config.theme == t, i18n::tr(key));
             }
+            Ctl::Look(l) => self.draw_look(p, r, l, th),
             Ctl::Notify(k) => {
                 let n = self.config.notifications;
                 let key = [Key::SetNotifyWaiting, Key::SetNotifyStarted, Key::SetNotifyFinished][k];
@@ -1050,7 +1225,7 @@ impl Win {
                 segment(r, self.config.tray_icon == i, i18n::tr(key));
             }
             Ctl::UsageAccount(k) => {
-                let text = if k == 0 { i18n::tr(Key::SetUsageHighest) } else { self.usage.get(k - 1).map(|(n, _)| n.as_str()).unwrap_or("") };
+                let text = if k == 0 { i18n::tr(Key::SetUsageHighest) } else { self.usage.get(k - 1).map(|c| c.label.as_str()).unwrap_or("") };
                 segment(r, self.usage_choice() == Some(k), text);
             }
             Ctl::Detail(d) => {
@@ -1068,18 +1243,19 @@ impl Win {
         let is_lifted = |row: Option<usize>| row.is_some() && row == lifted;
         if let Some((_, _, r)) = &target {
             let (dash, gap, t) = (self.dp(6.0), self.dp(4.0), line.round() as i32);
+            let place = if th.bold() && !th.dark { 0x7A_5A_08 } else { th.scroll_thumb };
             let mut x = r.x + self.dp(6.0);
             while x < r.x + r.w - self.dp(6.0) {
                 let w = dash.min(r.x + r.w - self.dp(6.0) - x);
-                p.fill(Rect { x, y: r.y, w, h: t }, th.line);
-                p.fill(Rect { x, y: r.y + r.h - t, w, h: t }, th.line);
+                p.fill(Rect { x, y: r.y, w, h: t }, place);
+                p.fill(Rect { x, y: r.y + r.h - t, w, h: t }, place);
                 x += dash + gap;
             }
             let mut y = r.y + self.dp(6.0);
             while y < r.y + r.h - self.dp(6.0) {
                 let h = dash.min(r.y + r.h - self.dp(6.0) - y);
-                p.fill(Rect { x: r.x, y, w: t, h }, th.line);
-                p.fill(Rect { x: r.x + r.w - t, y, w: t, h }, th.line);
+                p.fill(Rect { x: r.x, y, w: t, h }, place);
+                p.fill(Rect { x: r.x + r.w - t, y, w: t, h }, place);
                 y += dash + gap;
             }
         }
@@ -1111,7 +1287,7 @@ impl Win {
                 if l.row() == Some(row) {
                     label(moved(r), *l);
                     if let Label::Card(_) = l {
-                        p.round_rect_outline(moved(r), radius, line * 2.0, th.accent);
+                        p.round_rect_outline(moved(r), radius, line * 2.0, th.outline);
                     }
                 }
             }
@@ -1120,6 +1296,11 @@ impl Win {
                     control(moved(r), *c);
                 }
             }
+        }
+        // the control Tab has reached: an outline around it with a gap, seen on a chosen (yellow) one too
+        if let Some(r) = self.key_focus.and_then(|c| self.layout.rect(c)) {
+            let g = self.dp(3.0);
+            p.round_rect_outline(Rect { x: r.x - g, y: r.y - g, w: r.w + 2 * g, h: r.h + 2 * g }, radius + g as f32, line * 2.0, th.outline);
         }
         // the error over the top edge while its row is scrolled away: a click far down never fails without a word
         let bar = self.error_bar_h();
@@ -1133,13 +1314,158 @@ impl Win {
         // more than fits: a thin bar on the right shows where the view is (the wheel and the arrows scroll)
         let page = self.layout.height;
         if page > p.h && p.h > 0 {
-            let track = p.h - self.dp(8.0);
+            // it starts under the hawk, not on it
+            let first = head_h.max(0) + self.dp(4.0);
+            let track = p.h - first - self.dp(4.0);
             let h = (track as i64 * p.h as i64 / page as i64) as i32;
-            let y = self.dp(4.0) + (track - h) * self.scroll / (page - p.h).max(1);
-            p.round_rect(Rect { x: p.w - self.dp(6.0), y, w: self.dp(3.0), h }, self.dp(1.5) as f32, th.faint);
+            let y = first + (track - h) * self.scroll / (page - p.h).max(1);
+            let c = if th.bold() && !th.dark { 0x8A_65_08 } else { th.scroll_thumb };
+            p.round_rect(Rect { x: p.w - self.dp(6.0), y, w: self.dp(3.0), h }, self.dp(1.5) as f32, c);
         }
     }
+
+    /// What the look draws behind the top of the page: the sign (Calm), the yellow band (Classic) or the hawk alone
+    /// (Bold). It scrolls with the page. Returns where it ends (0 or less: scrolled away, or nothing to keep clear of).
+    fn draw_page_head(&self, p: &Canvas, look: Look, dark: bool) -> i32 {
+        let button = self.layout.rect(Ctl::AddAccount).map_or(0, |r| r.y);
+        let hawk = |h: i32, c: u32| {
+            if let Some(m) = hawk::mask(Art::Settings, self.ctx.scale) {
+                p.mask(&m, p.w - m.w, -self.scroll, c, Rect { x: 0, y: 0, w: p.w, h });
+            }
+        };
+        match look {
+            Look::Calm => {
+                // smaller when the button stands higher (no line under the title)
+                let room = button + self.scroll - self.dp(8.0);
+                let s = self.dp(44.0).min(room - self.dp(8.0));
+                let r = Rect { x: p.w - self.dp(24.0) - s, y: (room - s) / 2 + self.dp(2.0) - self.scroll, w: s, h: s };
+                p.round_rect(r, s as f32 * 0.25, YELLOW);
+                if let Some(m) = hawk::mask(Art::Sign, s as f32 / Art::Sign.size().0) {
+                    p.mask(&m, r.x, r.y, INK, r);
+                }
+                0
+            }
+            Look::Classic => {
+                let h = button - self.dp(3.0);
+                p.fill(Rect { x: 0, y: 0, w: p.w, h }, YELLOW);
+                hawk(h, INK);
+                h
+            }
+            Look::Bold => {
+                let end = self.dp(Art::Settings.size().1) - self.scroll;
+                hawk(end, if dark { YELLOW } else { INK });
+                self.layout.cards().first().map_or(end, |c| c.y.min(end))
+            }
+        }
+    }
+
+    /// The picture of a look: the main window in small, in the light or dark colours used now, and its name.
+    fn draw_look(&self, p: &Canvas, r: Rect, look: Look, th: &Theme) {
+        let f = &self.fonts;
+        let on = th.look == look;
+        let s = self.ctx.scale;
+        let radius = self.dp(6.0) as f32;
+        p.round_rect(r, radius, th.panel);
+        let name_h = self.dp(26.0);
+        let name = Rect { x: r.x, y: r.y + r.h - name_h, w: r.w, h: name_h };
+        if on {
+            p.round_rect(name, radius, th.fill);
+            p.fill(Rect { h: name_h / 2, ..name }, th.fill);
+        }
+        let key = match look {
+            Look::Calm => Key::SetLookCalm,
+            Look::Classic => Key::SetLookClassic,
+            Look::Bold => Key::SetLookBold,
+        };
+        let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        p.text(if on { &f.bold } else { &f.text }, if on { th.on_fill } else { th.text }, i18n::tr(key), name, flags);
+        // the small window
+        let t = Theme::new(th.dark, look);
+        let side = t.side();
+        let at = |x: f32, y: f32, w: f32, h: f32| {
+            let d = |v: f32| (v * s).round() as i32;
+            Rect { x: r.x + d(x), y: r.y + d(y), w: d(x + w) - d(x), h: (d(y + h) - d(y)).max(1) }
+        };
+        let (w, h, lw) = (USAGE_W, model::LOOK_DP - 26.0, 62.0);
+        p.fill(at(1.0, 6.0, w - 2.0, h - 6.0), t.background);
+        p.round_rect(at(1.0, 1.0, w - 2.0, 14.0), radius - s, t.background);
+        p.fill(at(1.0, 6.0, lw, h - 6.0), side.panel);
+        p.round_rect(at(1.0, 1.0, lw, 14.0), radius - s, side.panel);
+        p.fill(at(lw - 6.0, 1.0, 7.0, 14.0), side.panel);
+        let bar = |x: f32, y: f32, w: f32, h: f32, c: u32| p.round_rect(at(x, y, w, h), h * s / 2.0, c);
+        let art = |a: Art, k: f32, right: f32, c: u32, clip: Rect| {
+            if let Some(m) = hawk::mask(a, k * s) {
+                p.mask(&m, r.x + self.dp(right) - m.w, r.y + self.dp(1.0), c, clip);
+            }
+        };
+        match look {
+            Look::Calm => {
+                p.round_rect(at(6.0, 6.0, 8.0, 8.0), 2.0 * s, YELLOW);
+                bar(17.0, 9.0, 24.0, 3.0, t.text);
+                for (k, (share, c)) in [(0.45, t.bar), (0.85, t.warn)].into_iter().enumerate() {
+                    let y = 21.0 + 34.0 * k as f32;
+                    bar(6.0, y + 2.0, 20.0, 3.0, t.text);
+                    p.text_mid(
+                        &f.tiny,
+                        if k == 0 { t.text } else { t.warn },
+                        if k == 0 { "41%" } else { "88%" },
+                        r.x + self.dp(lw - 5.0),
+                        r.y + self.dp(y + 3.5),
+                        true,
+                    );
+                    bar(6.0, y + 9.0, 51.0, 2.0, t.track);
+                    bar(6.0, y + 9.0, 51.0 * share, 2.0, c);
+                    bar(6.0, y + 16.0, 42.0, 2.0, t.dot);
+                    bar(6.0, y + 22.0, 34.0, 2.0, t.dot);
+                }
+            }
+            Look::Classic => {
+                p.round_rect(at(1.0, 1.0, lw, 14.0), radius - s, YELLOW);
+                p.fill(at(8.0, 1.0, lw - 7.0, 14.0), YELLOW);
+                p.fill(at(1.0, 8.0, lw, 7.0), YELLOW);
+                art(Art::Classic, 0.235, lw + 1.0, INK, at(1.0, 1.0, lw, 14.0));
+            }
+            Look::Bold => {
+                bar(6.0, 9.0, 24.0, 3.0, side.number);
+                let c = t.card(false);
+                p.round_rect(at(3.0, 51.0, lw - 5.0, 37.0), 3.0 * s, c.background);
+                let head = at(lw + 1.0, 1.0, w - lw - 2.0, 18.0);
+                p.round_rect(head, radius - s, side.panel);
+                p.fill(Rect { w: head.w / 2, ..head }, side.panel);
+                p.fill(Rect { y: head.y + head.h / 2, h: head.h - head.h / 2, ..head }, side.panel);
+                art(Art::Bold, 0.2, w - 1.0, if t.dark { YELLOW } else { INK }, head);
+            }
+        }
+        if look != Look::Calm {
+            for (k, share) in [0.45, 0.85].into_iter().enumerate() {
+                let y = 18.0 + 35.0 * k as f32;
+                let card = (look == Look::Bold && k == 1).then(|| t.card(false));
+                let c = match card {
+                    Some(c) => c.text,
+                    None if k == 1 => t.warn,
+                    None => side.number,
+                };
+                p.text_mid(&f.number, c, if k == 0 { "41" } else { "88" }, r.x + self.dp(6.0), r.y + self.dp(y + 10.0), false);
+                bar(29.0, y + 6.0, 24.0, 2.5, card.map_or(side.text, |c| c.text));
+                bar(29.0, y + 11.0, 18.0, 2.0, card.map_or(side.dot, |c| c.text));
+                bar(6.0, y + 19.0, 51.0, 3.0, card.map_or(side.track, |c| c.track));
+                bar(6.0, y + 19.0, 51.0 * share, 3.0, card.map_or(if k == 1 { t.warn } else { side.bar }, |c| c.text));
+                bar(6.0, y + 26.0, 42.0, 2.0, card.map_or(side.dot, |c| c.text));
+            }
+        }
+        // the steps on the right
+        bar(lw + 8.0, 9.0, 40.0, 3.0, if look == Look::Bold { side.text } else { t.text });
+        for k in 0..6 {
+            let y = 26.0 + 10.0 * k as f32;
+            bar(lw + 8.0, y, 5.0, 3.0, t.accent);
+            bar(lw + 17.0, y, [52.0, 40.0, 60.0, 34.0, 55.0, 46.0][k], 2.5, t.dot);
+        }
+        p.round_rect_outline(r, radius, if on { 2.0 * s } else { s.max(1.0) }, if on { th.outline } else { th.line });
+    }
 }
+
+/// Logical width of the picture of a look.
+const USAGE_W: f32 = model::USAGE_CHOICE_DP;
 
 /// 12.5 as "12.5", 50 as "50".
 fn fmt_budget(b: f64) -> String {
@@ -1191,6 +1517,36 @@ unsafe fn browse_folder(owner: HWND) -> Option<PathBuf> {
     (ok && !s.is_empty()).then(|| PathBuf::from(s))
 }
 
+/// The settings of the demo as they are in memory now (None: config.json is the truth).
+fn demo_config() -> Option<Config> {
+    with_win(|w| w.demo_text.is_some().then(|| w.config.clone())).flatten()
+}
+
+/// The main window took over another look, or Windows went light or dark: this window follows with its next drawing.
+pub fn theme_changed() {
+    let Some((h, th)) = with_win(|w| (w.hwnd, w.theme())) else { return };
+    if h != 0 {
+        crate::window::window_frame(h, &th);
+        unsafe { InvalidateRect(h, null(), 0) };
+    }
+}
+
+/// A look was chosen in the tray menu while this window is open.
+pub fn look_chosen(look: Look) {
+    with_win(|w| {
+        if let Some(t) = &mut w.demo_text {
+            if let Ok(n) = config_write::edit_text(t, &ConfigEdit::Look(look)) {
+                *t = n;
+            }
+            w.config.look = look;
+        }
+    });
+    if let Some(h) = hwnd() {
+        unsafe { refresh_if_changed(h) };
+        theme_changed();
+    }
+}
+
 unsafe fn run_action(h: HWND, a: Action) {
     match a {
         Action::None => {}
@@ -1208,9 +1564,14 @@ unsafe fn run_action(h: HWND, a: Action) {
                 SetCapture(h);
             }
         }
+        Action::EditThenFocus(edits, c, dir) => {
+            run_action(h, Action::Edit(edits));
+            with_win(|w| w.go_to_row_of(c, dir.as_deref()));
+        }
         Action::Edit(edits) => {
             with_win(|w| w.save(&edits));
-            crate::window::config_saved();
+            let look = with_win(|w| w.saved_a_look(&edits)) == Some(true);
+            crate::window::config_saved(demo_config(), look);
             // the main window has read the file now: the rows follow its order (Reset to automatic)
             with_win(|w| w.sort_rows());
         }
@@ -1218,13 +1579,13 @@ unsafe fn run_action(h: HWND, a: Action) {
             let (text, cap) = (ws(&i18n::trf(Key::SetRemoveAsk, &[&name])), ws(i18n::tr(Key::MenuSettings)));
             if MessageBoxW(h, text.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
                 with_win(|w| w.save(&edits));
-                crate::window::config_saved();
+                crate::window::config_saved(demo_config(), false);
             }
         }
         Action::Browse => {
             if let Some(p) = browse_folder(h) {
                 with_win(|w| w.save(&[ConfigEdit::AddAccount(p)]));
-                crate::window::config_saved();
+                crate::window::config_saved(demo_config(), false);
             }
         }
         Action::Hooks(dir, name) => {
@@ -1262,7 +1623,7 @@ unsafe fn run_action(h: HWND, a: Action) {
                             w.error = None;
                             w.reload();
                         });
-                        crate::window::config_saved();
+                        crate::window::config_saved(demo_config(), false);
                         with_win(|w| w.sort_rows());
                     }
                     Err(e) => {
@@ -1350,6 +1711,10 @@ pub fn open(ctx: Context) {
         }
         let inst = GetModuleHandleW(null());
         let class = ws(CLASS);
+        // the window class is registered once, so its two icons are made once
+        static ICONS: std::sync::OnceLock<(HICON, HICON)> = std::sync::OnceLock::new();
+        let icon = |metric: i32| draw::icon_from_ico(draw::ICON_BYTES, GetSystemMetrics(metric).max(16));
+        let (large, small) = *ICONS.get_or_init(|| (icon(SM_CXICON), icon(SM_CXSMICON)));
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -1357,12 +1722,12 @@ pub fn open(ctx: Context) {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: inst,
-            hIcon: draw::icon_from_ico(draw::ICON_BYTES, GetSystemMetrics(SM_CXICON).max(16)),
+            hIcon: large,
             hCursor: LoadCursorW(0, IDC_ARROW as *const u16),
             hbrBackground: 0,
             lpszMenuName: null(),
             lpszClassName: class.as_ptr(),
-            hIconSm: draw::icon_from_ico(draw::ICON_BYTES, GetSystemMetrics(SM_CXSMICON).max(16)),
+            hIconSm: small,
         };
         RegisterClassExW(&wc);
         let title = ws(&format!("TrayHawk: {}", i18n::tr(Key::MenuSettings)));
@@ -1386,9 +1751,9 @@ pub fn open(ctx: Context) {
         }
         let scale = crate::window::scale_of(h);
         let win = Win::new(h, Context { scale, ..ctx });
-        let dark = win.theme().dark;
+        let th = win.theme();
         WIN.with(|w| *w.borrow_mut() = Some(win));
-        crate::window::dark_frame(h, dark);
+        crate::window::window_frame(h, &th);
         let mut wr = RECT::default();
         GetWindowRect(h, &mut wr);
         if crate::window::snapshot_off_screen() {
@@ -1553,7 +1918,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_KEYDOWN => {
-            let a = with_win(|w| w.key(wp, key_down(VK_CONTROL))).unwrap_or(Action::None);
+            let a = with_win(|w| if wp == VK_TAB { w.tab(key_down(VK_SHIFT)) } else { w.key(wp, key_down(VK_CONTROL)) }).unwrap_or(Action::None);
             if with_win(|w| w.drag.is_none()) == Some(true) && GetCapture() == h {
                 // Esc ended the drag
                 KillTimer(h, TIMER_AUTOSCROLL);
@@ -1582,10 +1947,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_SETTINGCHANGE => {
-            if let Some(dark) = with_win(|w| w.theme().dark) {
-                crate::window::dark_frame(h, dark);
-            }
-            InvalidateRect(h, null(), 0);
+            theme_changed();
             DefWindowProcW(h, msg, wp, lp)
         }
         WM_CLOSE => {
@@ -1695,8 +2057,16 @@ mod tests {
         let acc = dir.join(".claude-work");
         std::fs::create_dir_all(&acc).unwrap();
         let path = dir.join("TrayHawk").join("config.json");
-        let ctx =
-            Context { owner: 0, path: Some(path.clone()), demo: None, data: None, shown: Vec::new(), theme: Theme::new(false, None), scale: 1.5, home: None };
+        let ctx = Context {
+            owner: 0,
+            path: Some(path.clone()),
+            demo: None,
+            data: None,
+            shown: Vec::new(),
+            theme: Theme::new(false, Look::Calm),
+            scale: 1.5,
+            home: None,
+        };
         let mut w = Win::new(0, ctx);
         w.relayout(1080, 2000);
         assert!(w.rows.is_empty() && !path.exists());
@@ -1760,7 +2130,7 @@ mod tests {
         // c is an API account: it is no choice for the usage icon
         let a = click(&mut w, Ctl::AccKind(2, AccountKind::Api));
         run(&mut w, a);
-        let names: Vec<String> = w.usage.iter().map(|(n, _)| n.clone()).collect();
+        let names: Vec<String> = w.usage.iter().map(|c| c.label.clone()).collect();
         assert_eq!(names, vec![".claude-a".to_string(), ".claude-b".to_string()], "{:?}", w.error);
         assert_eq!(w.usage_choice(), Some(0), "nothing set: the highest week");
         // tray icon, whose week, header detail: saved into config.json, a second click on the same choice saves nothing
@@ -1812,7 +2182,7 @@ mod tests {
         let canvas = Canvas::new(1080, 990).unwrap();
         for l in [crate::i18n::Lang::En, crate::i18n::Lang::Sk] {
             assert!(!crate::i18n::t(l, Key::SetUsageHighest).is_empty() && !crate::i18n::t(l, Key::SetTrayUsage).is_empty());
-            w.draw(&canvas, &Theme::new(true, None));
+            w.draw(&canvas, &Theme::new(true, Look::Bold));
         }
         let _ = (dirs, std::fs::remove_dir_all(&dir));
     }
@@ -1840,7 +2210,7 @@ mod tests {
         assert_eq!(w.layout.rect(Ctl::TrayIcon(TrayIcon::Usage)), Some(choice), "the choice stays under the mouse");
         assert!((0..cw).all(|x| w.hit(x, bar - 1).is_none()));
         // drawn: the line of the bar in the error colour, across the whole window
-        let th = Theme::new(false, None);
+        let th = Theme::new(false, Look::Calm);
         let canvas = Canvas::new(cw, ch).unwrap();
         w.draw(&canvas, &th);
         // the same click again saves on the new file and the bar goes
@@ -1864,8 +2234,16 @@ mod tests {
         let path = dir.join("TrayHawk").join("config.json");
         let adds: Vec<ConfigEdit> = dirs.iter().map(|d| ConfigEdit::AddAccount(d.clone())).collect();
         config_write::apply_all(&path, &adds).unwrap();
-        let ctx =
-            Context { owner: 0, path: Some(path.clone()), demo: None, data: None, shown: Vec::new(), theme: Theme::new(false, None), scale: 1.5, home: None };
+        let ctx = Context {
+            owner: 0,
+            path: Some(path.clone()),
+            demo: None,
+            data: None,
+            shown: Vec::new(),
+            theme: Theme::new(false, Look::Calm),
+            scale: 1.5,
+            home: None,
+        };
         let mut w = Win::new(0, ctx);
         w.relayout(1080, 2000);
         (dir, path, dirs, w)
@@ -2079,8 +2457,16 @@ mod tests {
         config_write::apply_all(&path, &edits).unwrap();
         let text = std::fs::read_to_string(&path).unwrap().replacen('{', "{\"account_order\": \"manual\",", 1);
         std::fs::write(&path, text).unwrap();
-        let ctx =
-            Context { owner: 0, path: Some(path.clone()), demo: None, data: None, shown: Vec::new(), theme: Theme::new(false, None), scale: 1.0, home: None };
+        let ctx = Context {
+            owner: 0,
+            path: Some(path.clone()),
+            demo: None,
+            data: None,
+            shown: Vec::new(),
+            theme: Theme::new(false, Look::Calm),
+            scale: 1.0,
+            home: None,
+        };
         let mut w = Win::new(0, ctx);
         assert_eq!(names(&w), ["c", "a", "b"]);
         w.relayout(720, 660);
@@ -2133,5 +2519,213 @@ mod tests {
         assert!(matches!(click(&mut w, Ctl::AccOpen(0)), Action::None));
         assert!(matches!(click(&mut w, Ctl::AddAccount), Action::None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn looks_by_mouse_and_keyboard() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-set-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.json");
+        std::fs::write(&path, "{\"accounts\": [{\"path\": \"C:\\\\a\"}], \"theme\": \"light\"}").unwrap();
+        let ctx = Context {
+            owner: 0,
+            path: Some(path.clone()),
+            demo: None,
+            data: None,
+            shown: Vec::new(),
+            theme: Theme::new(false, Look::Calm),
+            scale: 1.0,
+            home: None,
+        };
+        let mut w = Win::new(0, ctx);
+        w.relayout(720, 660);
+        let saved = || config::load(&path).0.look;
+        let a = click(&mut w, Ctl::Look(Look::Bold));
+        run(&mut w, a);
+        assert_eq!((saved(), w.theme().look), (Look::Bold, Look::Bold));
+        assert!(matches!(click(&mut w, Ctl::Look(Look::Bold)), Action::None), "the look in use is not written again");
+        // Tab goes through everything in reading order and comes round; the text fields are edited at once
+        w.relayout(720, 660);
+        let order = w.layout.tab_order();
+        assert!(order.windows(2).all(|p| {
+            let (a, b) = (w.layout.rect(p[0]).unwrap(), w.layout.rect(p[1]).unwrap());
+            (a.y, a.x) < (b.y, b.x)
+        }));
+        for c in &order {
+            let a = w.tab(false);
+            assert!(matches!(a, Action::Redraw), "{c:?}");
+            assert_eq!(w.focus.or(w.key_focus), Some(*c));
+            w.relayout(720, 660);
+            let r = w.layout.rect(*c).unwrap();
+            assert!(r.y >= 0 && r.y + r.h <= 660, "{c:?} is scrolled into view: {r:?}");
+        }
+        w.tab(false);
+        assert_eq!(w.key_focus, Some(order[0]), "round again");
+        w.tab(true);
+        assert_eq!(w.key_focus, order.last().copied());
+        // on a look the arrows choose, Space and Enter press
+        w.key_focus = Some(Ctl::Look(Look::Bold));
+        for (vk, look) in [(VK_LEFT, Look::Classic), (VK_LEFT, Look::Calm), (VK_RIGHT, Look::Classic)] {
+            let a = w.key(vk, false);
+            run(&mut w, a);
+            assert_eq!((saved(), w.key_focus), (look, Some(Ctl::Look(look))));
+        }
+        w.key_focus = Some(Ctl::Look(Look::Calm));
+        assert!(matches!(w.key(VK_LEFT, false), Action::None), "nothing left of the first one");
+        let a = w.key(VK_SPACE, false);
+        run(&mut w, a);
+        assert_eq!(saved(), Look::Calm);
+        // Space on Add account opens its field, and the space itself is not typed there
+        w.key_focus = Some(Ctl::AddAccount);
+        w.key(VK_SPACE, false);
+        assert!(!w.char(0x20) && w.focus == Some(Ctl::AddName) && w.edit.text.is_empty());
+        w.key(0x41, false);
+        assert!(w.char('a' as u16) && w.edit.text == "a");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The page in every look, mode and scale, at random scroll positions and with random focus; nothing panics and the
+    /// drawing stays the same when it is drawn twice (nothing depends on what was there before).
+    #[test]
+    fn page_is_drawn_whole_in_all_six_and_all_scales() {
+        for (k, scale) in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.5].into_iter().enumerate() {
+            let shown = vec![(PathBuf::from("C:\\a"), "work".to_string()), (PathBuf::from("C:\\b"), "personal".to_string())];
+            let ctx = Context {
+                owner: 0,
+                path: None,
+                demo: (k % 2 == 0).then(Config::default),
+                data: None,
+                shown,
+                theme: Theme::new(false, Look::Calm),
+                scale,
+                home: None,
+            };
+            let mut w = Win::new(0, ctx);
+            w.error = None;
+            let (pw, ph) = ((model::WIDTH_DP * scale) as i32, (model::HEIGHT_DP * scale) as i32);
+            let (p, again) = (Canvas::new(pw, ph).unwrap(), Canvas::new(pw, ph).unwrap());
+            for look in Look::ALL {
+                for dark in [false, true] {
+                    for scroll in [0, 40, 300, 100_000] {
+                        w.scroll = scroll;
+                        w.relayout(pw, ph);
+                        w.key_focus = w.layout.tab_order().get(scroll as usize % 7).copied();
+                        let th = Theme::new(dark, look);
+                        // another test may switch the language between the two drawings: then once more
+                        let same = (0..5).any(|_| {
+                            w.draw(&p, &th);
+                            again.fill(Rect { x: 0, y: 0, w: pw, h: ph }, 0xFF_00_FF);
+                            w.draw(&again, &th);
+                            p.pixels() == again.pixels()
+                        });
+                        assert!(same, "{look:?} dark {dark} at {scale}, scrolled {scroll}");
+                        assert!(!again.pixels().contains(&0xFF_00_FF));
+                        if let Some(d) = std::env::var_os("TRAYHAWK_PICTURES").filter(|_| scroll == 100_000 || scroll == 0) {
+                            std::fs::create_dir_all(&d).unwrap();
+                            let name = format!("page-{}-{}-{scale}-{}.bmp", look.name(), if dark { "dark" } else { "light" }, scroll.min(1));
+                            draw::save_bmp(&PathBuf::from(d).join(name), &p.snapshot_pixels(), pw, ph).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tab out of a changed name: the next control belongs to the same account, also when the save moved the rows.
+    #[test]
+    fn tab_after_a_changed_name_stays_with_the_account() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-set-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.json");
+        std::fs::write(&path, "{\"accounts\": [{\"path\": \"C:\\\\a\"}]}").unwrap();
+        // two folders were found but are not in the file: a changed one is added to it and moves up
+        let shown = vec![(PathBuf::from("C:\\b"), "b".to_string()), (PathBuf::from("C:\\c"), "c".to_string())];
+        let ctx = Context { owner: 0, path: Some(path.clone()), demo: None, data: None, shown, theme: Theme::new(false, Look::Calm), scale: 1.0, home: None };
+        let mut w = Win::new(0, ctx);
+        w.relayout(720, 660);
+        assert_eq!(w.rows[2].dir, PathBuf::from("C:\\c"));
+        w.go_to(Ctl::AccName(2));
+        for u in "new".encode_utf16() {
+            w.char(u);
+        }
+        let Action::EditThenFocus(edits, c, dir) = w.tab(false) else { panic!("the name is saved") };
+        assert_eq!((c, dir.as_deref()), (Ctl::AccKind(2, AccountKind::Subscription), Some(std::path::Path::new("C:\\c"))));
+        w.save(&edits);
+        w.relayout(720, 660);
+        w.go_to_row_of(c, dir.as_deref());
+        assert_eq!(w.rows[1].dir, PathBuf::from("C:\\c"), "it moved up");
+        assert_eq!(w.key_focus, Some(Ctl::AccKind(1, AccountKind::Subscription)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The rows change places while a name is being typed and while a control has the focus: both stay with their account.
+    #[test]
+    fn a_typed_name_stays_with_its_account_when_the_rows_move() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-set-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.json");
+        let text = |order: [&str; 2]| format!("{{\"accounts\": [{{\"path\": \"C:\\\\{}\"}}, {{\"path\": \"C:\\\\{}\"}}]}}", order[0], order[1]);
+        std::fs::write(&path, text(["a", "b"])).unwrap();
+        let ctx = Context {
+            owner: 0,
+            path: Some(path.clone()),
+            demo: None,
+            data: None,
+            shown: Vec::new(),
+            theme: Theme::new(false, Look::Calm),
+            scale: 1.0,
+            home: None,
+        };
+        let mut w = Win::new(0, ctx);
+        w.relayout(720, 660);
+        w.start_edit(Ctl::AccName(0));
+        w.key_focus = Some(Ctl::AccWatch(1));
+        for u in "typed".encode_utf16() {
+            w.char(u);
+        }
+        std::fs::write(&path, text(["b", "a"])).unwrap();
+        assert!(w.reload_if_changed());
+        assert_eq!((w.focus, w.key_focus), (Some(Ctl::AccName(1)), Some(Ctl::AccWatch(0))));
+        assert_eq!(w.edit.text, "typed");
+        let Action::Edit(edits) = w.commit() else { panic!("the name is saved") };
+        assert!(matches!(&edits[..], [ConfigEdit::AccountField { path, field: "name", .. }] if path == std::path::Path::new("C:\\a")), "{edits:?}");
+        // the account goes away: nothing is left to write to
+        w.start_edit(Ctl::AccName(1));
+        std::fs::write(&path, "{\"accounts\": [{\"path\": \"C:\\\\b\"}]}").unwrap();
+        assert!(w.reload_if_changed());
+        assert_eq!((w.focus, w.key_focus), (None, Some(Ctl::AccWatch(0))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A look that could not be written is not taken over.
+    #[test]
+    fn a_look_counts_only_when_it_was_saved() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-set-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.json");
+        std::fs::write(&path, "{\"look\": \"classic\"}").unwrap();
+        let ctx = Context {
+            owner: 0,
+            path: Some(path.clone()),
+            demo: None,
+            data: None,
+            shown: Vec::new(),
+            theme: Theme::new(false, Look::Calm),
+            scale: 1.0,
+            home: None,
+        };
+        let mut w = Win::new(0, ctx);
+        let look = [ConfigEdit::Look(Look::Bold)];
+        w.save(&look);
+        assert!(w.saved_a_look(&look) && !w.saved_a_look(&[ConfigEdit::Theme(ThemeSetting::Dark)]));
+        // changed outside in the meantime: the save is refused
+        std::fs::write(&path, "{\"look\": \"calm\"}").unwrap();
+        w.save(&look);
+        assert!(!w.saved_a_look(&look) && w.config.look == Look::Calm);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

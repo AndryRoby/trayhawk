@@ -1,6 +1,7 @@
 // Drawing for the window: GDI into a 32-bit in-memory bitmap, text via DrawTextW. No crates.
-// Contents: Canvas (rectangles, rounded shapes, triangle, image, text), Font, colour helpers, Theme, icon helpers.
+// Contents: Canvas (rectangles, rounded shapes, triangle, image, mask, text), Font, colour helpers, icon helpers.
 use crate::ffi::*;
+pub use crate::look::{Theme, INK, YELLOW};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -201,20 +202,50 @@ impl Canvas {
         }
     }
 
-    /// Text in a rectangle; returns the height. `flags` are DT_* flags.
-    pub fn text(&self, font: &Font, c: u32, text: &str, r: Rect, flags: u32) -> i32 {
-        if r.w <= 0 || text.is_empty() {
-            return 0;
+    /// Text in a rectangle. `flags` are DT_* flags. A line outside the canvas (scrolled away) costs nothing.
+    pub fn text(&self, font: &Font, c: u32, text: &str, r: Rect, flags: u32) {
+        if r.w <= 0 || text.is_empty() || r.y >= self.h || r.y + r.h <= 0 {
+            return;
         }
         unsafe {
             SelectObject(self.dc, font.0);
             SetTextColor(self.dc, cref(c));
             let t: Vec<u16> = text.encode_utf16().collect();
             let mut rc = RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h.max(1) };
-            let mut measured = rc;
-            DrawTextW(self.dc, t.as_ptr(), t.len() as i32, &mut measured, flags | DT_CALCRECT | DT_NOPREFIX);
             DrawTextW(self.dc, t.as_ptr(), t.len() as i32, &mut rc, flags | DT_NOPREFIX);
-            measured.bottom - measured.top
+        }
+    }
+
+    /// One line of text whose capital letters are centred on `cy`, so a large number sits level with the small text next
+    /// to it. `right`: the text ends at `x` instead of starting there. Returns its width.
+    pub fn text_mid(&self, font: &Font, c: u32, text: &str, x: i32, cy: i32, right: bool) -> i32 {
+        let w = self.text_width(font, text);
+        let mut m = TEXTMETRICW::default();
+        // text_width has selected the font; capitals of Segoe UI are 0.7 of the em
+        unsafe { GetTextMetricsW(self.dc, &mut m) };
+        let cap = (m.tmHeight - m.tmInternalLeading) as f32 * 0.7;
+        let top = (cy as f32 + cap / 2.0).round() as i32 - m.tmAscent;
+        self.text(font, c, text, Rect { x: if right { x - w } else { x }, y: top, w: w + 1, h: m.tmHeight }, DT_LEFT | DT_SINGLELINE);
+        w
+    }
+
+    /// Ink of colour `c` through a coverage mask, inside `clip`.
+    pub fn mask(&self, m: &crate::hawk::Mask, x: i32, y: i32, c: u32, clip: Rect) {
+        let (x0, y0, x1, y1) = self.clip(clip);
+        let (x0, y0, x1, y1) = (x0.max(x), y0.max(y), x1.min(x + m.w), y1.min(y + m.h));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let px = self.pixels();
+        for yy in y0..y1 {
+            let row = &m.px[((yy - y) * m.w) as usize..];
+            for xx in x0..x1 {
+                let k = row[(xx - x) as usize];
+                if k > 0 {
+                    let i = (yy * self.w + xx) as usize;
+                    px[i] = if k == 255 { c } else { mix(px[i], c, k as f32 / 255.0) };
+                }
+            }
         }
     }
 
@@ -257,6 +288,8 @@ pub struct Families {
 }
 
 pub const TEXT_FONT: &str = "Segoe UI Variable Text";
+/// The cut of the same family for large sizes.
+pub const DISPLAY_FONT: &str = "Segoe UI Variable Display";
 pub const TEXT_FONT_FALLBACK: &str = "Segoe UI";
 pub const ICON_FONT: &str = "Segoe Fluent Icons";
 pub const ICON_FONT_FALLBACK: &str = "Segoe MDL2 Assets";
@@ -290,7 +323,17 @@ pub fn font_families(force_win10: bool) -> &'static Families {
 
 impl Font {
     pub fn new(height: i32, weight: i32) -> Font {
-        let face = ws(font_families(false).text);
+        Font::of(font_families(false).text, height, weight)
+    }
+
+    /// For large sizes: the Display cut where Windows has it.
+    pub fn display(height: i32, weight: i32) -> Font {
+        let text = font_families(false).text;
+        Font::of(if text == TEXT_FONT { DISPLAY_FONT } else { text }, height, weight)
+    }
+
+    fn of(face: &str, height: i32, weight: i32) -> Font {
+        let face = ws(face);
         let h = unsafe {
             CreateFontW(
                 -height.max(1),
@@ -360,14 +403,6 @@ pub fn mix(a: u32, b: u32, k: f32) -> u32 {
     f(16) | f(8) | f(0)
 }
 
-pub fn lighter(c: u32, k: f32) -> u32 {
-    mix(c, 0xFF_FFFF, k)
-}
-
-pub fn darker(c: u32, k: f32) -> u32 {
-    mix(c, 0x00_0000, k)
-}
-
 /// Relative luminance per WCAG (linear sRGB), 0 to 1.
 pub fn luminance_wcag(c: u32) -> f32 {
     let lin = |s: u32| {
@@ -385,113 +420,6 @@ pub fn luminance_wcag(c: u32) -> f32 {
 pub fn contrast(a: u32, b: u32) -> f32 {
     let (x, y) = (luminance_wcag(a), luminance_wcag(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
-}
-
-/// Text colour on a background: near black or white, whichever has the higher contrast.
-pub fn text_on(c: u32) -> u32 {
-    if contrast(c, 0x10_10_10) >= contrast(c, 0xFF_FF_FF) {
-        0x10_10_10
-    } else {
-        0xFF_FF_FF
-    }
-}
-
-/// Colour saturation 0 to 1 (grey is 0).
-pub fn saturation(c: u32) -> f32 {
-    let r = ((c >> 16) & 0xFF) as f32;
-    let g = ((c >> 8) & 0xFF) as f32;
-    let b = (c & 0xFF) as f32;
-    let max = r.max(g).max(b);
-    if max <= 0.0 {
-        0.0
-    } else {
-        (max - r.min(g).min(b)) / max
-    }
-}
-
-/// Colour brightness 0 to 1 (to pick a text colour).
-pub fn brightness(c: u32) -> f32 {
-    let r = ((c >> 16) & 0xFF) as f32;
-    let g = ((c >> 8) & 0xFF) as f32;
-    let b = (c & 0xFF) as f32;
-    (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
-}
-
-/// Window colours following the Windows light or dark mode.
-#[derive(Clone, Copy, Debug)]
-pub struct Theme {
-    pub dark: bool,
-    pub background: u32,
-    pub panel: u32,
-    pub line: u32,
-    pub text: u32,
-    pub muted: u32,
-    pub faint: u32,
-    pub hover: u32,
-    pub accent: u32,
-    /// Usage went up (orange).
-    pub warn: u32,
-    /// Usage went down (green).
-    pub ok: u32,
-    pub error: u32,
-    /// Scrollbar: the track (only under the mouse) and the thumb at rest, under the mouse and while dragged.
-    pub scroll_track: u32,
-    pub scroll_thumb: u32,
-    pub scroll_thumb_hover: u32,
-    pub scroll_thumb_drag: u32,
-}
-
-impl Theme {
-    pub fn from_windows() -> Theme {
-        Theme::new(!light_theme(), accent_color().map(from_cref))
-    }
-
-    pub fn new(dark: bool, accent: Option<u32>) -> Theme {
-        // a grey Windows accent (for example dark grey) would be invisible on the coloured bars: use our own blue then
-        let accent = accent.filter(|&a| saturation(a) >= 0.25);
-        if dark {
-            // the accent must be light enough on a dark background
-            let a = accent.map(|a| if brightness(a) < 0.45 { lighter(a, 0.45) } else { a }).unwrap_or(0x4C_C2_FF);
-            Theme {
-                dark,
-                background: 0x1C_1C_1C,
-                panel: 0x24_24_24,
-                line: 0x38_38_38,
-                text: 0xF2_F2_F2,
-                muted: 0xA8_A8_A8,
-                faint: 0x70_70_70,
-                hover: 0x30_30_30,
-                accent: a,
-                warn: 0xFF_A2_4A,
-                ok: 0x5F_D6_8E,
-                error: 0xFF_7B_7B,
-                scroll_track: 0x2B_2B_2B,
-                scroll_thumb: 0x6E_6E_6E,
-                scroll_thumb_hover: 0x9A_9A_9A,
-                scroll_thumb_drag: 0xB8_B8_B8,
-            }
-        } else {
-            let a = accent.map(|a| if brightness(a) > 0.55 { darker(a, 0.35) } else { a }).unwrap_or(0x00_5F_B8);
-            Theme {
-                dark,
-                background: 0xF3_F3_F3,
-                panel: 0xFF_FF_FF,
-                line: 0xE0_E0_E0,
-                text: 0x1B_1B_1B,
-                muted: 0x5E_5E_5E,
-                faint: 0x9C_9C_9C,
-                hover: 0xEE_EE_EE,
-                accent: a,
-                warn: 0xC2_5E_00,
-                ok: 0x10_7C_41,
-                error: 0xC4_2B_1C,
-                scroll_track: 0xE8_E8_E8,
-                scroll_thumb: 0x8A_8A_8A,
-                scroll_thumb_hover: 0x6A_6A_6A,
-                scroll_thumb_drag: 0x50_50_50,
-            }
-        }
-    }
 }
 
 /// Saves BGRA pixels as a BMP (bottom to top, 32 bit) to check the drawing.
@@ -564,6 +492,8 @@ pub fn glyphs_present(face: &str, chars: &[char]) -> Vec<bool> {
 
 /// The icon file embedded in the program (sizes 16 to 256).
 pub const ICON_BYTES: &[u8] = include_bytes!("../assets/trayhawk.ico");
+/// The same sign in yellow on ink, the tray icon of the Bold look.
+pub const ICON_BOLD_BYTES: &[u8] = include_bytes!("../assets/trayhawk-bold.ico");
 
 /// One image of an .ico file: size in pixels, where its data starts and how long it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,25 +579,7 @@ mod tests {
         assert_eq!(mix(0x00_00_00, 0xFF_FF_FF, 0.0), 0x00_00_00);
         assert_eq!(mix(0x00_00_00, 0xFF_FF_FF, 1.0), 0xFF_FF_FF);
         assert_eq!(mix(0x00_00_00, 0xFF_FF_FF, 0.5), 0x80_80_80);
-        assert_eq!(text_on(0xFF_FF_FF), 0x10_10_10);
-        assert_eq!(text_on(0x00_00_00), 0xFF_FF_FF);
         assert!((contrast(0x00_00_00, 0xFF_FF_FF) - 21.0).abs() < 0.01);
-        assert_eq!(saturation(0x80_80_80), 0.0);
-        assert!(brightness(0xFF_FF_FF) > 0.99);
-    }
-
-    #[test]
-    fn theme_accent_rules() {
-        let light = Theme::new(false, None);
-        let dark = Theme::new(true, None);
-        assert!(!light.dark && dark.dark);
-        assert_eq!(light.accent, 0x00_5F_B8);
-        assert_eq!(dark.accent, 0x4C_C2_FF);
-        // a grey accent is ignored, a saturated one is used
-        assert_eq!(Theme::new(false, Some(0x55_55_55)).accent, 0x00_5F_B8);
-        assert_eq!(Theme::new(false, Some(0x10_20_C0)).accent, 0x10_20_C0);
-        // a dark accent is lightened on the dark theme
-        assert!(brightness(Theme::new(true, Some(0x10_20_C0)).accent) > brightness(0x10_20_C0));
     }
 
     #[test]

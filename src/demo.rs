@@ -4,7 +4,7 @@
 // and hook events with one session waiting for approval. The real home, CLAUDE_CONFIG_DIR, %APPDATA%\TrayHawk and
 // %LOCALAPPDATA%\TrayHawk are never read: the window gets the settings, the home and the data folder from here.
 use crate::accounts::fingerprint;
-use crate::config::{AccountConfig, AccountKind, Config};
+use crate::config::{AccountConfig, AccountKind, Config, Look};
 use crate::hooks::{event_line, events_path, HookEvent};
 use crate::json::{self, J};
 use std::io::{self, Write};
@@ -502,6 +502,8 @@ pub fn prepare(temp: &Path, pid: u32, now: i64, frame: Option<u32>) -> io::Resul
             account(&personal, "personal", 2),
             AccountConfig { kind: AccountKind::Api, monthly_budget_usd: Some(50.0), ..account(&api, "API key", 3) },
         ],
+        // the look of a new installation
+        look: Look::Classic,
         show_costs: true,
         show_account_cost: true,
         ..Config::default()

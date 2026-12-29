@@ -1,7 +1,7 @@
 // Search (Ctrl+F): the one-line text field, folding of case and diacritics, which sessions and timeline rows match,
 // and a worker thread that reads the step texts of the listed sessions off the window thread.
 // Only the texts the window shows are searched (step descriptions, never the content of thinking blocks).
-use crate::data::Timeline;
+use crate::data::{read_opening, Opening, Timeline};
 use crate::ffi::{PostMessageW, HWND};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ const CACHE_BYTES: usize = 32 << 20;
 pub struct LineEdit {
     pub text: String,
     pub caret: usize,
+    /// The whole text is selected: typing replaces it.
+    pub all: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +58,10 @@ impl LineEdit {
         if add.is_empty() {
             return false;
         }
+        if std::mem::take(&mut self.all) {
+            self.clear();
+            return self.insert(s);
+        }
         let at = self.byte(self.caret);
         self.text.insert_str(at, &add);
         self.caret += add.chars().count();
@@ -65,6 +71,15 @@ impl LineEdit {
     /// An editing key; true when the text or the caret changed.
     pub fn key(&mut self, k: EditKey) -> bool {
         let before = self.clone();
+        if std::mem::take(&mut self.all) {
+            // of a selected text an arrow keeps one end, a deleting key leaves nothing
+            match k {
+                EditKey::Back | EditKey::Delete | EditKey::CtrlBack => self.clear(),
+                EditKey::Left | EditKey::CtrlLeft | EditKey::Home => self.caret = 0,
+                EditKey::Right | EditKey::CtrlRight | EditKey::End => self.caret = self.len(),
+            }
+            return true;
+        }
         let chars: Vec<char> = self.text.chars().collect();
         let n = chars.len();
         let word_left = |mut i: usize| {
@@ -105,8 +120,13 @@ impl LineEdit {
     }
 
     pub fn clear(&mut self) {
-        self.text.clear();
-        self.caret = 0;
+        *self = LineEdit::default();
+    }
+
+    /// Ctrl+A, and Ctrl+F in an open field.
+    pub fn select_all(&mut self) {
+        self.caret = self.len();
+        self.all = !self.text.is_empty();
     }
 }
 
@@ -130,9 +150,68 @@ const FOLD: &[(char, &str)] = &[
     ('z', "\u{17a}\u{17c}\u{17e}"),
 ];
 
+fn fold_char(c: char) -> char {
+    if c.is_ascii() {
+        c
+    } else {
+        FOLD.iter().find(|(_, v)| v.contains(c)).map(|p| p.0).unwrap_or(c)
+    }
+}
+
 /// Lower case without diacritics, so "Uprav" finds the same as the accented form.
 pub fn fold(s: &str) -> String {
-    s.chars().flat_map(char::to_lowercase).map(|c| if c.is_ascii() { c } else { FOLD.iter().find(|(_, v)| v.contains(c)).map(|p| p.0).unwrap_or(c) }).collect()
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    s.chars().flat_map(char::to_lowercase).map(fold_char).collect()
+}
+
+/// The words of a folded query; a name matches when it has all of them, in any order.
+pub fn words(folded_query: &str) -> Vec<String> {
+    folded_query.split_whitespace().map(str::to_string).collect()
+}
+
+pub fn has_words(folded: &str, words: &[String]) -> bool {
+    words.iter().all(|w| folded.contains(w.as_str()))
+}
+
+/// Where the words stand in the text as it is written: byte ranges, in order, joined when they touch.
+pub fn found_ranges(text: &str, words: &[String]) -> Vec<(usize, usize)> {
+    // each byte of the folded text knows the letter it came from
+    let mut folded = String::with_capacity(text.len());
+    let mut from: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        for f in c.to_lowercase().map(fold_char) {
+            folded.push(f);
+            from.resize(folded.len(), (i, i + c.len_utf8()));
+        }
+    }
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for w in words.iter().filter(|w| !w.is_empty()) {
+        out.extend(folded.match_indices(w.as_str()).map(|(i, m)| (from[i].0, from[i + m.len() - 1].1)));
+    }
+    out.sort_unstable();
+    out.dedup_by(|b, a| {
+        let joined = b.0 <= a.1;
+        if joined {
+            a.1 = a.1.max(b.1);
+        }
+        joined
+    });
+    out
+}
+
+/// A long text cut so that the first found word is near its start ("… the settings page").
+pub fn snippet(text: &str, words: &[String]) -> String {
+    const BEFORE: usize = 18;
+    let Some(&(at, _)) = found_ranges(text, words).first() else { return text.to_string() };
+    let before: Vec<(usize, char)> = text[..at].char_indices().collect();
+    if before.len() <= 2 * BEFORE {
+        return text.to_string();
+    }
+    let near = &before[before.len() - BEFORE..];
+    let start = near.iter().find(|(_, c)| c.is_whitespace()).map_or(near[0].0, |(i, c)| i + c.len_utf8());
+    format!("\u{2026} {}", &text[start..])
 }
 
 /// State of the search in the window.
@@ -142,8 +221,9 @@ pub struct Search {
     pub edit: LineEdit,
     /// Incremented on every change of the query; results of an older version are thrown away.
     pub version: u64,
-    /// The folded and trimmed query ("" = no filter).
+    /// The folded and trimmed query ("" = no filter), and its words.
     pub query: String,
+    pub words: Vec<String>,
     /// Sessions with a step that matches (from the worker).
     pub hits: HashSet<PathBuf>,
     /// The worker searched all listed sessions for this version.
@@ -167,6 +247,7 @@ impl Search {
     pub fn set_query(&mut self) -> u64 {
         self.version += 1;
         self.query = fold(self.edit.text.trim());
+        self.words = words(&self.query);
         self.hits.clear();
         self.done = self.query.is_empty();
         self.rows.clear();
@@ -175,12 +256,18 @@ impl Search {
         self.version
     }
 
-    /// Opens the field (with the last query when it was closed).
+    /// The list of sessions changed: search it again and keep what was found until then, so no row blinks.
+    pub fn renew(&mut self) {
+        self.version += 1;
+        self.done = self.query.is_empty();
+    }
+
+    /// Opens the field with the last query selected: typing replaces it.
     pub fn open(&mut self) {
         if !self.open {
             self.open = true;
-            self.edit.text = self.last.clone();
-            self.edit.caret = self.edit.text.chars().count();
+            self.edit = LineEdit { text: self.last.clone(), ..LineEdit::default() };
+            self.edit.select_all();
             self.set_query();
         }
     }
@@ -228,11 +315,6 @@ impl Search {
         self.current = Some(c);
         Some(self.rows[c])
     }
-}
-
-/// Whether a session stays in the list: no query, the selected one, a title match or a step match.
-pub fn session_visible(title: &str, path: &Path, folded_query: &str, hits: &HashSet<PathBuf>, selected: bool) -> bool {
-    folded_query.is_empty() || selected || hits.contains(path) || fold(title).contains(folded_query)
 }
 
 // --- Worker thread ---
@@ -365,6 +447,95 @@ impl Drop for SearchWorker {
     }
 }
 
+// --- Names of the sessions ---
+
+/// A transcript whose names are wanted; read again only when its length changed.
+#[derive(Clone, Debug)]
+pub struct NameJob {
+    pub path: PathBuf,
+    pub len: u64,
+}
+
+#[derive(Default)]
+struct NameState {
+    jobs: Option<(Vec<NameJob>, Option<String>)>,
+    out: Vec<(PathBuf, Opening)>,
+    quit: bool,
+}
+
+/// Reads the names of the sessions of the last days in a thread ahead of the search, so a key press never waits for a disk.
+pub struct NameReader {
+    shared: Arc<(Mutex<NameState>, Condvar)>,
+}
+
+impl NameReader {
+    pub fn start(window: HWND, message: u32) -> NameReader {
+        let shared: Arc<(Mutex<NameState>, Condvar)> = Arc::default();
+        let s = shared.clone();
+        std::thread::spawn(move || Self::run(s, window, message));
+        NameReader { shared }
+    }
+
+    fn run(s: Arc<(Mutex<NameState>, Condvar)>, window: HWND, message: u32) {
+        let mut seen: HashMap<PathBuf, u64> = HashMap::new();
+        let mut pattern: Option<String> = None;
+        let lock = || s.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let (jobs, p) = {
+                let mut g = lock();
+                loop {
+                    if g.quit {
+                        return;
+                    }
+                    if let Some(j) = g.jobs.take() {
+                        break j;
+                    }
+                    g = s.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if p != pattern {
+                seen.clear();
+                pattern = p;
+            }
+            seen.retain(|k, _| jobs.iter().any(|j| &j.path == k));
+            let mut fresh = Vec::new();
+            for j in jobs {
+                if seen.get(&j.path) == Some(&j.len) {
+                    continue;
+                }
+                if lock().quit {
+                    return;
+                }
+                fresh.push((j.path.clone(), read_opening(&j.path, pattern.as_deref())));
+                seen.insert(j.path, j.len);
+            }
+            if fresh.is_empty() {
+                continue;
+            }
+            lock().out.append(&mut fresh);
+            if window != 0 {
+                unsafe { PostMessageW(window, message, 0, 0) };
+            }
+        }
+    }
+
+    pub fn request(&self, jobs: Vec<NameJob>, pattern: Option<&str>) {
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).jobs = Some((jobs, pattern.map(str::to_string)));
+        self.shared.1.notify_all();
+    }
+
+    pub fn take(&self) -> Vec<(PathBuf, Opening)> {
+        std::mem::take(&mut self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).out)
+    }
+}
+
+impl Drop for NameReader {
+    fn drop(&mut self) {
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).quit = true;
+        self.shared.1.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,14 +645,96 @@ mod tests {
     }
 
     #[test]
-    fn session_visible_title_or_hit_or_selected() {
-        let hits: HashSet<PathBuf> = [PathBuf::from("b.jsonl")].into_iter().collect();
-        let q = fold("D\u{e1}rk");
-        assert!(session_visible("Add a dark mode toggle", Path::new("a.jsonl"), &q, &hits, false));
-        assert!(session_visible("Unrelated", Path::new("b.jsonl"), &q, &hits, false));
-        assert!(session_visible("Unrelated", Path::new("c.jsonl"), &q, &hits, true));
-        assert!(!session_visible("Unrelated", Path::new("c.jsonl"), &q, &hits, false));
-        assert!(session_visible("Unrelated", Path::new("c.jsonl"), "", &hits, false));
+    fn names_match_in_any_order_without_diacritics() {
+        let q = |s: &str| words(&fold(s));
+        let name = fold("Oprav prihl\u{e1}senie na webe \u{17d}ilina");
+        for s in ["zilina oprav", "PRIHLASENIE", "prihl\u{e1}s web", "  na   oprav "] {
+            assert!(has_words(&name, &q(s)), "{s}");
+        }
+        assert!(!has_words(&name, &q("oprav kosice")), "every word is needed");
+        assert!(has_words(&name, &[]));
+    }
+
+    #[test]
+    fn found_ranges_point_into_the_written_text() {
+        let q = |s: &str| words(&fold(s));
+        let text = "Prihl\u{e1}senie: \u{17d}ilina \u{17e}ije";
+        let marked = |s: &str| found_ranges(text, &q(s)).into_iter().map(|(a, b)| &text[a..b]).collect::<Vec<_>>();
+        assert_eq!(marked("hlas"), ["hl\u{e1}s"]);
+        assert_eq!(marked("zi"), ["\u{17d}i", "\u{17e}i"]);
+        assert_eq!(marked("prihla senie"), ["Prihl\u{e1}senie"], "two that touch are one");
+        assert_eq!(marked("nothing"), Vec::<&str>::new());
+        // a letter whose small form has two characters, and one outside the basic plane
+        for t in ["\u{130}stanbul \u{1f600} done", "\u{1f600}\u{1f600}", ""] {
+            for w in ["i", "stan", "done", "\u{1f600}"] {
+                for (a, b) in found_ranges(t, &q(w)) {
+                    assert!(t.get(a..b).is_some_and(|s| !s.is_empty()), "{t} {w}: {a}..{b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snippet_shows_the_found_word() {
+        let q = |s: &str| words(&fold(s));
+        let long = "Please look at the whole project first and then make the settings page follow the dark mode of Windows";
+        let s = snippet(long, &q("settings"));
+        assert!(s.starts_with('\u{2026}') && s.contains("settings page") && s.find("settings").unwrap() < 24, "{s}");
+        assert_eq!(snippet(long, &q("look")), long);
+        assert_eq!(snippet(long, &q("missing")), long);
+    }
+
+    #[test]
+    fn selected_text_is_replaced_by_typing() {
+        let mut s = Search::default();
+        s.open();
+        s.edit.insert("dark");
+        s.set_query();
+        s.close();
+        s.open();
+        assert!(s.edit.all && s.edit.text == "dark");
+        assert!(s.edit.insert("w"));
+        assert_eq!((s.edit.text.as_str(), s.edit.caret, s.edit.all), ("w", 1, false));
+        s.edit.select_all();
+        assert!(s.edit.key(EditKey::Left) && !s.edit.all && s.edit.caret == 0);
+        s.edit.select_all();
+        assert!(s.edit.key(EditKey::Back) && s.edit.text.is_empty());
+        s.edit.select_all();
+        assert!(!s.edit.all, "nothing to select");
+    }
+
+    #[test]
+    fn names_are_read_in_the_background_and_again_after_a_change() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("a.jsonl");
+        let user = r#"{"type":"user","timestamp":"2026-12-07T18:24:32.909Z","message":{"role":"user","content":"Read the task about the zebra and do it"}}"#;
+        let name = |n: &str| format!(r#"{{"type":"custom-title","customTitle":"{n}","sessionId":"s"}}"#);
+        std::fs::write(&p, format!("{user}\n{}\n{}\n", name("Old name"), name("Stable name"))).unwrap();
+        let r = NameReader::start(0, 0);
+        let ask = |pattern: Option<&str>| {
+            let len = std::fs::metadata(&p).unwrap().len();
+            r.request(vec![NameJob { path: p.clone(), len }], pattern);
+            let start = std::time::Instant::now();
+            loop {
+                let got = r.take();
+                if !got.is_empty() || start.elapsed().as_millis() > 1500 {
+                    return got;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        };
+        let got = ask(None);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1.others, ["Stable name", "Read the task about the zebra and do it"], "the last given name wins");
+        assert!(got[0].1.start.is_some() && got[0].1.title.is_some());
+        assert!(ask(None).is_empty(), "the same length is not read again");
+        std::fs::write(&p, format!("{user}\n{}\n", name("A new and longer name"))).unwrap();
+        assert_eq!(ask(None)[0].1.others[0], "A new and longer name");
+        assert_eq!(ask(Some("x")).len(), 1, "another title pattern reads all again");
+        drop(r);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

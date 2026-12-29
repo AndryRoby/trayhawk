@@ -1,6 +1,6 @@
 # Settings
 
-TrayHawk works without any settings: it finds every Claude Code folder by itself and follows the language and the light
+TrayHawk works without any settings of yours: it finds every Claude Code folder by itself and follows the language and the light
 or dark theme of Windows. A settings file is only needed to rename accounts, mark API key accounts, set a monthly budget
 or point to a limits CSV file.
 
@@ -11,6 +11,8 @@ or point to a limits CSV file.
   keeping every other field, unknown fields and their order, with a backup `config.json.bak`. You can also edit the
   file by hand.
 - The window notices when you save the file (within a second) and reloads it, no restart needed.
+- At the first start of a new installation TrayHawk creates the file with one field, `"look": "classic"`. Where an earlier
+  version ran, nothing is written and the look stays `calm`.
 - A missing file means the defaults below. A file that is not valid JSON, or has a field of the wrong type, also means
   the defaults, and the window shows a line with the error and the file name at the top of the left column. Unknown
   fields are ignored. A UTF-8 byte order mark at the start is fine.
@@ -23,6 +25,7 @@ or point to a limits CSV file.
 {
   "language": "auto",
   "theme": "auto",
+  "look": "classic",
   "accounts": [
     {
       "path": "%USERPROFILE%\\.claude-work",
@@ -56,6 +59,7 @@ or point to a limits CSV file.
 |---|---|---|---|
 | `language` | `"auto"`, `"en"`, `"sk"` | `"auto"` | Language of the window. `auto` follows the Windows display language (Slovak for Slovak, English otherwise). |
 | `theme` | `"auto"`, `"light"`, `"dark"` | `"auto"` | `auto` follows the Windows app mode. The switches `--light` and `--dark` win over this field. |
+| `look` | `"calm"`, `"classic"`, `"bold"` | `"calm"` | How the windows, the menus and the tray icon are drawn, light or dark by `theme`. A name this version does not know means `calm`, the other fields still apply. The switch `--look` wins over this field. |
 | `accounts` | array | `[]` | Settings of single folders, see below. A folder listed here that was not found by itself is added when it exists. |
 | `extra_dirs` | array of paths | `[]` | More Claude Code folders to show, with default settings. |
 | `default_name` | text | `"{folder}"` | Name template of accounts that have no `name`. |
@@ -66,8 +70,8 @@ or point to a limits CSV file.
 | `show_account_cost` | `true` or `false` | `true` | `false` hides the line "API-equivalent: … this month" under a subscription account, so its header shows only the limits. Tokens and prices of sessions and the monthly sum of API accounts stay (they follow `show_costs`). With `false` TrayHawk also reads less after a start and needs less memory, see [performance.md](performance.md#after-a-start). |
 | `account_order` | `"auto"` or `"manual"` | `"auto"` | How the accounts are ordered, see [Order of accounts](#order-of-accounts). Dragging an account in the settings sets `"manual"`. |
 | `notifications` | object | all `true` | Tray balloons: `waiting` (a session waits for approval or for your reply; needs the hooks from [limits.md](limits.md)), `started` (a new session on a watched account), `finished` (a session on a watched account ended). A missing field is `true`. |
-| `tray_icon` | `"logo"` or `"usage"` | `"logo"` | `usage` draws the week's percent of one account as the tray icon, green, orange, red or grey by the forecast (see [Usage tray icon](limits.md#usage-tray-icon)). A change shows within a second. |
-| `tray_usage_account` | text or `null` | `null` | The account whose week the usage icon shows: its limits key or its name, any case. `null`, an empty text or a name no account has: the subscription account with the highest week. |
+| `tray_icon` | `"logo"` or `"usage"` | `"logo"` | `usage` draws the week's percent of one account as the tray icon, yellow, orange, red or grey by the forecast (see [Usage tray icon](limits.md#usage-tray-icon)). A change shows within a second. |
+| `tray_usage_account` | text or `null` | `null` | The account whose week the usage icon shows: its limits key, its name or its folder path, any case. `null`, an empty text or a name no account has: the subscription account with the highest week. The settings window offers each signed-in subscription once, see [limits.md](limits.md#usage-tray-icon). |
 | `limits_detail` | `"compact"` or `"full"` | `"compact"` | What the header of a subscription account says under the week line. `compact`: one forecast sentence. `full`: the forecast with the pace it uses, the pace (24 h, 3 h, week average), the budget to the reset and the model weeks of the limits CSV. |
 | `limits_refresh_command` | array of texts or `null` | `null` | Adds "Refresh limits now" to the tray menu, see [below](#limits_refresh_command). An empty array is the same as `null`. Not in the settings window. |
 
@@ -91,9 +95,18 @@ or point to a limits CSV file.
 - `{folder}`: the name of the folder. `.claude` is "default", `.claude-work`, `.claude_work` and `.claude.work` are
   "work", any other folder gives its last path component.
 - `{email}`: the part of the account e-mail before the `@`, read from `.claude.json`. The file is opened only when a
-  template contains `{email}`; without an e-mail `{folder}` is used.
+  template of the folder or a default template contains `{email}`; without an e-mail `{folder}` is used.
 - `{name}`: the final name of the account (only in key templates).
 - Any other text is copied as it is, for example `"{email} (work)"`.
+
+## Which sessions and accounts show at once
+
+- Every session that wrote something in the last 10 minutes always shows, however many there are. The others of an
+  account show by 5: "Show 10", then "Show all (23)", and "Less" goes back.
+- Folders signed in to the same account (the same e-mail when a template uses `{email}`, otherwise the same limits key)
+  are one section with the sessions of all of them. An API key account is always its own section.
+- Accounts without a session in the last 3 days stand behind one row at the bottom, "Accounts without sessions: 3". A
+  signed-in subscription stays on top for 7 days, so that its limits are in view.
 
 ## Which folders are shown
 

@@ -5,7 +5,7 @@
 // then a footer. The window draws exactly these rectangles; a page taller than the window scrolls.
 // Dragging the accounts: the pure parts (threshold, where a card lands, where the line goes, the new order, Alt+arrow
 // and scrolling at the edge) are here so the tests check them without a window.
-use crate::config::{AccountKind, LangSetting, LimitsDetail, ThemeSetting, TrayIcon};
+use crate::config::{AccountKind, LangSetting, LimitsDetail, Look, ThemeSetting, TrayIcon};
 use crate::draw::Rect;
 
 /// Logical width of the window content.
@@ -43,6 +43,8 @@ pub enum Ctl {
     AddBrowse,
     Lang(LangSetting),
     Theme(ThemeSetting),
+    /// One of the three looks: a small picture of the window with its name.
+    Look(Look),
     Notify(usize),
     Startup,
     /// What the tray icon shows ("tray_icon").
@@ -55,6 +57,21 @@ pub enum Ctl {
 }
 
 impl Ctl {
+    /// The same control of another account row.
+    pub fn in_row(self, k: usize) -> Ctl {
+        match self {
+            Ctl::AccGrip(_) => Ctl::AccGrip(k),
+            Ctl::AccName(_) => Ctl::AccName(k),
+            Ctl::AccKind(_, kind) => Ctl::AccKind(k, kind),
+            Ctl::AccBudget(_) => Ctl::AccBudget(k),
+            Ctl::AccWatch(_) => Ctl::AccWatch(k),
+            Ctl::AccHooks(_) => Ctl::AccHooks(k),
+            Ctl::AccRemove(_) => Ctl::AccRemove(k),
+            Ctl::AccOpen(_) => Ctl::AccOpen(k),
+            c => c,
+        }
+    }
+
     /// The account row a control belongs to.
     pub fn row(self) -> Option<usize> {
         match self {
@@ -90,6 +107,7 @@ pub enum Label {
     AccPath(usize),
     RowLang,
     RowTheme,
+    RowLook,
     RowNotify,
     RowStartup,
     /// The usage section: its heading, its rows, and a line on compact and full under the last one.
@@ -133,6 +151,30 @@ impl Layout {
     pub fn hit(&self, x: i32, y: i32) -> Option<Ctl> {
         self.controls.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, c)| *c)
     }
+    /// The controls in reading order for Tab: every one but the drag handles (Alt+Up and Alt+Down move an account).
+    pub fn tab_order(&self) -> Vec<Ctl> {
+        let mut v: Vec<(Rect, Ctl)> = self.controls.iter().filter(|(_, c)| !matches!(c, Ctl::AccGrip(_))).copied().collect();
+        v.sort_by_key(|(r, _)| (r.y, r.x));
+        v.into_iter().map(|(_, c)| c).collect()
+    }
+
+    /// The neighbour of a choice in its own row (Left and Right), for the choices of which exactly one is on.
+    pub fn neighbour(&self, c: Ctl, right: bool) -> Option<Ctl> {
+        let same = |x: &Ctl| match (c, x) {
+            (Ctl::AccKind(i, _), Ctl::AccKind(j, _)) => i == *j,
+            (Ctl::Lang(_), Ctl::Lang(_))
+            | (Ctl::Theme(_), Ctl::Theme(_))
+            | (Ctl::Look(_), Ctl::Look(_))
+            | (Ctl::TrayIcon(_), Ctl::TrayIcon(_))
+            | (Ctl::UsageAccount(_), Ctl::UsageAccount(_))
+            | (Ctl::Detail(_), Ctl::Detail(_)) => true,
+            _ => false,
+        };
+        let row: Vec<Ctl> = self.controls.iter().map(|(_, x)| *x).filter(same).collect();
+        let i = row.iter().position(|x| *x == c)?;
+        if right { row.get(i + 1) } else { i.checked_sub(1).and_then(|i| row.get(i)) }.copied()
+    }
+
     pub fn rect(&self, c: Ctl) -> Option<Rect> {
         self.controls.iter().find(|(_, x)| *x == c).map(|(r, _)| *r)
     }
@@ -156,6 +198,9 @@ pub fn layout(kinds: &[AccountKind], width: i32, scale: f32, error: bool, manual
 
 /// Height of the Add account panel (logical).
 pub const ADD_PANEL_DP: f32 = 176.0;
+
+/// Height of the picture of a look with its name under it (logical).
+pub const LOOK_DP: f32 = 118.0;
 
 /// Width of one choice in the usage rows (logical) and how many fit on one line of the "Icon shows" row.
 pub const USAGE_CHOICE_DP: f32 = 156.0;
@@ -251,6 +296,11 @@ pub fn layout_all(kinds: &[AccountKind], usage_accounts: usize, width: i32, scal
         l.controls.push((r(cx + k as i32 * p(110.0), y, p(110.0), p(32.0)), Ctl::Theme(s)));
     }
     y += p(40.0);
+    row(&mut l, y, Label::RowLook);
+    for (k, s) in Look::ALL.into_iter().enumerate() {
+        l.controls.push((r(cx + k as i32 * p(USAGE_CHOICE_DP + 6.0), y, p(USAGE_CHOICE_DP), p(LOOK_DP)), Ctl::Look(s)));
+    }
+    y += p(LOOK_DP + 10.0);
     row(&mut l, y, Label::RowNotify);
     for k in 0..NOTIFY_KEYS.len() {
         l.controls.push((r(cx + k as i32 * p(130.0), y, p(124.0), p(32.0)), Ctl::Notify(k)));
@@ -469,11 +519,11 @@ mod tests {
             no_overlap(&l, scale);
             assert_eq!(l.hit(1, 1), None);
         }
-        // two accounts and the error line: everything up to the General section fits into the window at 100 %, the
-        // usage section below it is reached by scrolling (crate::settings_window tests scroll to it)
+        // two accounts and the error line: everything down to the three looks fits into the window at 100 %, what is
+        // below them is reached by scrolling (crate::settings_window tests scroll to it)
         let l = layout(&[AccountKind::Subscription, AccountKind::Api], WIDTH_DP as i32, 1.0, true, true);
-        let startup = l.rect(Ctl::Startup).unwrap();
-        assert!(startup.y + startup.h <= HEIGHT_DP as i32, "{startup:?}");
+        let looks = Look::ALL.map(|k| l.rect(Ctl::Look(k)).unwrap());
+        assert!(looks.iter().all(|r| r.y == looks[0].y && r.y + r.h <= HEIGHT_DP as i32 && r.x + r.w <= WIDTH_DP as i32), "{looks:?}");
     }
 
     #[test]

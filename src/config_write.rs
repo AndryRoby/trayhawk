@@ -5,7 +5,7 @@
 // copied to config.json.bak first, the new text goes to a temporary file that is flushed and renamed over config.json,
 // then read back; when it does not give the expected settings, the original bytes are put back.
 use crate::accounts::normalize_dir;
-use crate::config::{self, AccountKind, LangSetting, LimitsDetail, ThemeSetting, TrayIcon};
+use crate::config::{self, AccountKind, LangSetting, LimitsDetail, Look, ThemeSetting, TrayIcon};
 use crate::json::{self, J};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,8 @@ const MAX_BYTES: u64 = 4 << 20;
 pub enum ConfigEdit {
     Language(LangSetting),
     Theme(ThemeSetting),
+    /// "look": "calm", "classic" or "bold".
+    Look(Look),
     /// "waiting", "started" or "finished" in "notifications".
     Notification(&'static str, bool),
     AddAccount(PathBuf),
@@ -143,6 +145,7 @@ pub fn edit_text(text: &str, edit: &ConfigEdit) -> Result<String, WriteError> {
                 ThemeSetting::Dark => "dark",
             }),
         ),
+        ConfigEdit::Look(l) => set(obj, "look", str_value(l.name())),
         ConfigEdit::TrayIcon(i) => set(
             obj,
             "tray_icon",
@@ -305,6 +308,7 @@ pub fn config_text(c: &config::Config) -> String {
                 ThemeSetting::Dark => "dark",
             }),
         ),
+        ("look".into(), s(c.look.name())),
         (
             "notifications".into(),
             J::Obj(vec![("waiting".into(), J::Bool(n.waiting)), ("started".into(), J::Bool(n.started)), ("finished".into(), J::Bool(n.finished))]),
@@ -701,5 +705,18 @@ mod tests {
         assert!(get(&a).order_set && get(&a).order == 100, "{out}");
         assert!(!get(&b).order_set, "{out}");
         assert!(!out.contains("auto_order") && !out.contains("account_order"), "{out}");
+    }
+
+    #[test]
+    fn a_look_is_written_next_to_everything_else() {
+        let text = "{\n  \"mine\": 1,\n  \"theme\": \"dark\",\n  \"look\": \"something newer\"\n}\n";
+        for look in Look::ALL {
+            let new = edit_text(text, &ConfigEdit::Look(look)).unwrap();
+            let c = config::parse(&new).unwrap();
+            assert_eq!((c.look, c.theme), (look, ThemeSetting::Dark));
+            assert_eq!(new, text.replace("something newer", look.name()));
+        }
+        let c = config::Config { look: Look::Bold, ..Default::default() };
+        assert_eq!(config::parse(&config_text(&c)).unwrap().look, Look::Bold);
     }
 }

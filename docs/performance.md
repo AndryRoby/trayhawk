@@ -61,9 +61,14 @@ This is a very large amount of data. The time grows with the size of the transcr
 `trayhawk.exe --demo` (3 made-up accounts, 24 sessions), 0.3.2, 330 seconds: 0.1% of one core and 2.5 MB of private memory in
 the tray when the window was never opened, 1.4% and 10.5 MB with the window visible.
 
+0.4.0 next to 0.3.3, both with the window visible for 90 seconds on 29 December 2026: 10.5 and 10.4 MB of private memory, 1.0% and
+1.4% of one core. A hidden test draws 500 sessions: a frame after switching the look or typing a letter takes 7 to 15 ms of
+processor time.
+
 ## Size
 
-`trayhawk.exe` is 1.98 MB (1,975,296 bytes, in 0.3.1 1,816,576) and `trayhawk-cli.exe` 0.67 MB (671,744 bytes). Both have the C
+`trayhawk.exe` is 2.54 MB (2,542,592 bytes, in 0.3.3 2,024,448: half of the difference is the hawk, drawn for each display
+scale) and `trayhawk-cli.exe` 0.69 MB (685,056 bytes). Both have the C
 runtime linked in, so they need no Visual C++ Redistributable.
 
 ## What was measured
