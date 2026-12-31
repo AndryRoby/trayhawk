@@ -339,3 +339,14 @@ set in `monthly_budget_usd`.
 Limits belong to the signed-in Claude account, not to the folder. When two folders are signed in with the same e-mail and
 only one has limit data, the other shows the same values. The e-mail is read from `.claude.json` only when a name or key
 template in `config.json` uses `{email}`.
+
+## Known limitations of messages and Send now
+
+These are about [messages to a session](messages.md), not about usage limits:
+
+- The number of agents next to Send now can be too high: an agent that was stopped still counts for up to 30 minutes after
+  its last step.
+- "Waits for the next step" means the session's own next step: while only its agents work, their steps do not take the
+  message, so it can wait longer than the line suggests.
+- When a session could not be started again after Send now, its header can still say "running" for a short while, although the
+  line under the message already says that it stands still.

@@ -7,7 +7,72 @@ All notable changes to this project are listed here. The format follows
 
 - A winget package.
 - Code signing of the executables.
-- A cache for the cost scan, so that a start does not read the whole month again.
+
+## [0.7.0] - 2026-12-31
+
+**In short:** Send now interrupts a session started with `claude -p` for your message. The click stops the running step with
+everything it started, the answer being written and all agents at work; what already runs in the background goes on.
+
+### Added
+
+- **Send now** and **Cancel** under every message that waits, by mouse, with Tab and Enter, or Ctrl+Enter for Send now. A
+  session started by a script (`claude -p`) is interrupted and goes on at once with the message, in the same folder, with the same
+  options and environment. The step it was at is stopped with everything it had started, the agents that work for it end too (the
+  line under the message says so before, with their number), and Claude is told what was stopped;
+  what the session runs in the background goes on. What exactly happens is in [docs/messages.md](docs/messages.md).
+- Send now is offered only where it works. For a session that is open in a terminal, in the Claude app or in another program the line
+  under the message says when it comes instead.
+- **Turn on messages…** under a message whose account does not take messages while it works, and **Messages to working sessions** in the
+  tray menu: TrayHawk shows the change to `settings.json`, asks, makes a backup and adds only its own hook. The same menu item
+  takes it out again. In 0.6.0 the hook had to be added by hand.
+- Scripts can tell that their session goes on in TrayHawk: its old process ends with the exit code 98.
+- The demo shows three waiting messages: in a session of a script, in one in a terminal and in an account without the hook.
+
+### Fixed
+
+- The line under a message tells the truth. It said "waits for the next step" also when the account had no hook and the message could come
+  only after the session had ended.
+- A woken session has "read" a message when the model answers it, not already when Claude Code has loaded the session.
+- A message that TrayHawk could not hand over is never missing from the disk, not even for a moment.
+- A session whose step takes longer than a minute and a half says "running" while it is open, not "done".
+- A message that begins with a slash is handed over as text. Claude Code took it for a command and did not answer it.
+- A damaged file in the `sessions` folder of an account, left by a crash of the PC, no longer keeps its messages waiting.
+
+## [0.6.0] - 2026-12-30
+
+### Added
+
+- A quiet line under the steps, **Write to this session**. Click it or press Enter, write a sentence, press Enter again: the
+  message stands among the steps with a small state (waits, read at 10:52, not delivered and why). Until then the window only
+  watches, as before.
+  - A running session takes the message after its next step or before it stops. This needs the hook `trayhawk-cli message` for
+    the events PostToolUse, PostToolUseFailure and Stop. Without the hook the message is handed over once the session ended.
+  - A finished session is woken with it (`claude -p --resume`) on its own account, in its own folder and with the permissions,
+    model and effort it had last, never with freer permissions. No console window opens. What the session was allowed only by
+    options of its command line is not known and therefore not given again.
+  - `"app_messages_file"` in `config.json`: messages to a session that is open in the Claude app are appended to this file, for a
+    session that reads it itself.
+- With a `title_pattern` in the settings the list shows only the tasks the pattern names and the sessions you began yourself.
+  Other sessions of scripts, for example a test that asks one thing and ends, are found by the search. They select nothing
+  and give no notice.
+- Messages are small files in `%USERPROFILE%\.trayhawk\messages`, deleted after 30 days. Nothing goes over the network from
+  TrayHawk itself.
+
+## [0.5.0] - 2026-12-30
+
+### Changed
+
+- A session opens at once, however large it is. TrayHawk reads its transcripts from the end: the newest steps come first and
+  the older ones follow in the background as long as the session is open. Choosing another session stops that reading.
+  Before, a session with many agents could take a minute to open.
+- What you read stays where it is while older steps are added above it.
+- The whole session is loaded (up to 100,000 steps), not only the last 6,000 steps and 24 MB. When the oldest steps are left
+  out, the line under the title says so while you scroll.
+- Going back to a session shows what was read before; only what was added since then is read. All sessions kept this way take
+  at most 150 MB.
+- The search in the open session shows its matches at once and adds those in older steps as they are read.
+- One sign everywhere: the hawk's head from the title bar, also in the tray in the Bold look and in the large sizes of the icon.
+- Tokens and costs counted once are kept in `%LOCALAPPDATA%\TrayHawk\sums.bin`, so a restart counts only what was added.
 
 ## [0.4.0] - 2026-12-30
 

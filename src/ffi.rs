@@ -41,6 +41,7 @@ pub struct SYSTEMTIME {
 extern "system" {
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetCurrentThread() -> HANDLE;
+    pub fn SetThreadPriority(thread: HANDLE, priority: i32) -> BOOL;
     /// Created, ended, kernel and user time in 100 ns.
     pub fn GetThreadTimes(t: HANDLE, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> BOOL;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
@@ -533,6 +534,31 @@ pub fn font_installed(face: &str) -> bool {
     found
 }
 
+/// Asked before anything appears on the screen: the browser, a viewer, a box, a window in front. In a test nothing ever does,
+/// and one that comes here without saying so (`shown`) fails.
+#[inline(always)]
+pub fn may_show(_what: &str) -> bool {
+    // the one test that opens a terminal is run by hand
+    #[cfg(test)]
+    if std::env::var_os("TRAYHAWK_LIVE_PROBE").is_some() {
+        return true;
+    }
+    #[cfg(test)]
+    SHOWN.with(|s| s.borrow_mut().as_mut().map(|s| s.push(_what.to_string())).unwrap_or_else(|| panic!("a test must not show anything: {_what}")));
+    !cfg!(test)
+}
+
+#[cfg(test)]
+thread_local!(static SHOWN: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) });
+
+/// What this would have shown.
+#[cfg(test)]
+pub fn shown(f: impl FnOnce()) -> Vec<String> {
+    SHOWN.with(|s| *s.borrow_mut() = Some(Vec::new()));
+    f();
+    SHOWN.with(|s| s.borrow_mut().take()).unwrap_or_default()
+}
+
 #[link(name = "shell32")]
 extern "system" {
     pub fn ShellExecuteW(h: HWND, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> HINSTANCE;
@@ -924,6 +950,52 @@ pub fn long_path(p: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[should_panic(expected = "must not show")]
+    fn a_test_that_would_open_something_fails() {
+        super::may_show("https://example.com");
+    }
+
+    /// Whoever calls Windows for it asks first, in the same function.
+    #[test]
+    fn everything_that_shows_something_asks_first() {
+        const CALLS: [&str; 8] = [
+            "ShellExecuteW(",
+            "MessageBoxW(",
+            "SHBrowseForFolderW(",
+            "TrackPopupMenu(",
+            "SetForegroundWindow(",
+            "CREATE_NEW_CONSOLE }",
+            "SW_SHOW)",
+            "SW_SHOWNORMAL)",
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut found, mut dirs) = (0, vec![src]);
+        while let Some(d) = dirs.pop() {
+            for p in std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                let code = text.split("#[cfg(test)]\nmod tests").next().unwrap().split("#[cfg(test)]\r\nmod tests").next().unwrap();
+                let lines: Vec<&str> = code.lines().collect();
+                for (i, l) in lines.iter().enumerate() {
+                    let is_call =
+                        CALLS.iter().any(|c| l.contains(c)) && !l.contains("fn ") && !l.trim_start().starts_with("//") && !l.contains("SW_SHOWNOACTIVATE");
+                    if !is_call || p.ends_with("ffi.rs") {
+                        continue;
+                    }
+                    found += 1;
+                    // back to the head of the function
+                    let head = (0..=i).rev().find(|&k| lines[k].contains("fn ") && !lines[k].trim_start().starts_with("//")).unwrap_or(0);
+                    assert!(lines[head..=i].iter().any(|l| l.contains("may_show(")), "{}:{}: {}", p.display(), i + 1, l.trim());
+                }
+            }
+        }
+        assert!(found >= 10, "{found}: the calls are looked for under other names now");
+    }
+
     use super::*;
 
     #[test]

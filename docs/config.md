@@ -51,7 +51,8 @@ or point to a limits CSV file.
   "tray_icon": "logo",
   "tray_usage_account": null,
   "limits_detail": "compact",
-  "limits_refresh_command": null
+  "limits_refresh_command": null,
+  "app_messages_file": null
 }
 ```
 
@@ -74,6 +75,7 @@ or point to a limits CSV file.
 | `tray_usage_account` | text or `null` | `null` | The account whose week the usage icon shows: its limits key, its name or its folder path, any case. `null`, an empty text or a name no account has: the subscription account with the highest week. The settings window offers each signed-in subscription once, see [limits.md](limits.md#usage-tray-icon). |
 | `limits_detail` | `"compact"` or `"full"` | `"compact"` | What the header of a subscription account says under the week line. `compact`: one forecast sentence. `full`: the forecast with the pace it uses, the pace (24 h, 3 h, week average), the budget to the reset and the model weeks of the limits CSV. |
 | `limits_refresh_command` | array of texts or `null` | `null` | Adds "Refresh limits now" to the tray menu, see [below](#limits_refresh_command). An empty array is the same as `null`. Not in the settings window. |
+| `app_messages_file` | path or `null` | `null` | Messages to a session that is open in the Claude app are appended to this file, one line each: time, title and id of the session, the text. For a session that reads such a file itself. `null`: they come through the hook, see [messages.md](messages.md). Not in the settings window. |
 
 ### One account (`accounts[]`)
 

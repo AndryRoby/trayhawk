@@ -16,6 +16,9 @@ const ID_REFRESH: u32 = 6;
 const LOOK_BASE: u32 = 20;
 const TOGGLE_BASE: u32 = 100;
 const TOGGLE_MAX: u32 = 900;
+/// Account i of the "Messages to working sessions" submenu.
+const MESSAGES_BASE: u32 = 1000;
+const MESSAGES_MAX: u32 = 1800;
 
 /// Ids of the menu on an account header in the main window (right click or Shift+F10).
 pub const HDR_OPEN_CLAUDE: u32 = 10;
@@ -60,6 +63,8 @@ pub enum MenuCmd {
     Settings,
     /// Turn the limits and alerts of account i on (with consent) or off (Undo).
     Toggle(usize),
+    /// Turn the messages to working sessions of account i on (with consent) or off (Undo).
+    Messages(usize),
     OpenConfigFolder,
     Quit,
     /// Run `limits_refresh_command` (crate::refresh).
@@ -99,6 +104,8 @@ pub struct MenuAccount {
     pub on: bool,
     /// Only partly on (an entry was removed by hand): the item says so.
     pub partial: bool,
+    /// Its sessions take messages while they work.
+    pub messages: bool,
 }
 
 /// "Refresh limits now" in the menu: not there without `limits_refresh_command`, grayed ("Refreshing limits…") while the
@@ -113,7 +120,26 @@ pub enum Refresh {
 /// The menu in the current language.
 pub fn build(accounts: &[MenuAccount], cli_found: bool, demo: bool, refresh: Refresh, look: Look) -> Vec<MenuItem> {
     let lang = crate::i18n::lang();
-    with_refresh(lang, with_look(lang, build_in(lang, accounts, cli_found, demo), look), refresh)
+    let items = with_messages(lang, build_in(lang, accounts, cli_found, demo), accounts);
+    with_refresh(lang, with_look(lang, items, look), refresh)
+}
+
+/// The menu with the submenu "Messages to working sessions" under the one of the limits: the same accounts, or the same
+/// note when there is nothing to choose.
+pub fn with_messages(lang: Lang, mut items: Vec<MenuItem>, accounts: &[MenuAccount]) -> Vec<MenuItem> {
+    let Some(at) = items.iter().position(|i| !i.children.is_empty()) else { return items };
+    let same = &items[at].children;
+    let children = if same.iter().any(|c| c.id >= TOGGLE_BASE) {
+        let one = |(i, a): (usize, &MenuAccount)| MenuItem {
+            checked: a.messages,
+            ..MenuItem::command(MESSAGES_BASE + i as u32, &format!("{} ({})", a.name, a.dir.display()))
+        };
+        accounts.iter().take((MESSAGES_MAX - MESSAGES_BASE) as usize).enumerate().map(one).collect()
+    } else {
+        same.clone()
+    };
+    items.insert(at + 1, MenuItem { text: t(lang, Key::MenuMessages).into(), enabled: true, children, ..Default::default() });
+    items
 }
 
 /// The menu with the submenu "Look" under Settings; the look in use has a dot.
@@ -182,6 +208,13 @@ pub fn consent_body(lang: Lang, dir: &Path, plan: &Plan) -> String {
     tf(lang, Key::ConsentBody, &[&plan.settings.display().to_string(), &changes.join("\n"), &backup])
 }
 
+/// The question before the messages are turned on, like `consent_body`.
+pub fn messages_body(lang: Lang, dir: &Path, name: &str, plan: &Plan) -> String {
+    let changes: Vec<String> = plan.changes.iter().map(|c| format!("- {c}")).collect();
+    let backup = if plan.existed { tf(lang, Key::ConsentBackup, &[&dir.display().to_string()]) } else { String::new() };
+    tf(lang, Key::MsgBody, &[name, &plan.settings.display().to_string(), &changes.join("\n"), &backup])
+}
+
 /// The command of a chosen menu id (0 = the menu was closed without a choice).
 pub fn command(id: u32) -> Option<MenuCmd> {
     match id {
@@ -192,6 +225,7 @@ pub fn command(id: u32) -> Option<MenuCmd> {
         ID_REFRESH => Some(MenuCmd::RefreshLimits),
         i if (LOOK_BASE..LOOK_BASE + 3).contains(&i) => Some(MenuCmd::Look(Look::ALL[(i - LOOK_BASE) as usize])),
         i if (TOGGLE_BASE..TOGGLE_MAX).contains(&i) => Some(MenuCmd::Toggle((i - TOGGLE_BASE) as usize)),
+        i if (MESSAGES_BASE..MESSAGES_MAX).contains(&i) => Some(MenuCmd::Messages((i - MESSAGES_BASE) as usize)),
         _ => None,
     }
 }
@@ -202,8 +236,8 @@ mod tests {
 
     fn accounts() -> Vec<MenuAccount> {
         vec![
-            MenuAccount { name: "work".into(), dir: PathBuf::from("C:\\Users\\a\\.claude-work"), on: true, partial: false },
-            MenuAccount { name: "personal".into(), dir: PathBuf::from("C:\\Users\\a\\.claude"), on: false, partial: false },
+            MenuAccount { name: "work".into(), dir: PathBuf::from("C:\\Users\\a\\.claude-work"), on: true, partial: false, messages: false },
+            MenuAccount { name: "personal".into(), dir: PathBuf::from("C:\\Users\\a\\.claude"), on: false, partial: false, messages: true },
         ]
     }
 
@@ -281,6 +315,25 @@ mod tests {
         // a new file has no backup line
         plan.existed = false;
         assert!(!consent_body(Lang::En, &dir, &plan).contains("backup"));
+    }
+
+    #[test]
+    fn messages_submenu_under_the_limits() {
+        for lang in [Lang::En, Lang::Sk] {
+            let m = with_messages(lang, build_in(lang, &accounts(), true, false), &accounts());
+            assert_eq!((m[2].text.as_str(), m[3].text.as_str()), (t(lang, Key::MenuEnable), t(lang, Key::MenuMessages)));
+            assert_eq!(
+                m[3].children.iter().map(|c| (c.checked, command(c.id))).collect::<Vec<_>>(),
+                [(false, Some(MenuCmd::Messages(0))), (true, Some(MenuCmd::Messages(1)))]
+            );
+            assert_eq!(m[3].children[1].text, "personal (C:\\Users\\a\\.claude)");
+            // nothing to choose: the same grayed note
+            for (cli, demo) in [(false, false), (true, true)] {
+                let m = with_messages(lang, build_in(lang, &accounts(), cli, demo), &accounts());
+                assert_eq!(m[3].children, m[2].children);
+            }
+        }
+        assert_eq!((command(999), command(1799), command(1800)), (None, Some(MenuCmd::Messages(799)), None));
     }
 
     #[test]

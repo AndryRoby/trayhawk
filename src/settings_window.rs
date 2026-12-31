@@ -611,7 +611,7 @@ impl Win {
             _ => self.add_text.clone(),
         };
         self.focus = Some(c);
-        self.edit = LineEdit { caret: text.chars().count(), text, all: false };
+        self.edit = LineEdit { caret: text.chars().count(), text, all: false, cap: 0 };
     }
 
     fn add_path(&mut self) -> Action {
@@ -1501,6 +1501,9 @@ extern "system" {
 
 /// The Windows folder picker; None when cancelled.
 unsafe fn browse_folder(owner: HWND) -> Option<PathBuf> {
+    if !crate::ffi::may_show("the folder picker") {
+        return None;
+    }
     let mut name = [0u16; 260];
     let title = ws(i18n::tr(Key::SetAccounts));
     let bi =
@@ -1577,7 +1580,7 @@ unsafe fn run_action(h: HWND, a: Action) {
         }
         Action::Remove(edits, name) => {
             let (text, cap) = (ws(&i18n::trf(Key::SetRemoveAsk, &[&name])), ws(i18n::tr(Key::MenuSettings)));
-            if MessageBoxW(h, text.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
+            if crate::ffi::may_show(&name) && MessageBoxW(h, text.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
                 with_win(|w| w.save(&edits));
                 crate::window::config_saved(demo_config(), false);
             }
@@ -1643,7 +1646,9 @@ unsafe fn run_action(h: HWND, a: Action) {
         Action::OpenConfig => {
             if let Some(p) = with_win(|w| w.ctx.path.clone()).flatten().filter(|p| p.is_file()) {
                 let (op, t) = (ws("open"), ws(&p.to_string_lossy()));
-                ShellExecuteW(0, op.as_ptr(), t.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                if crate::ffi::may_show("config.json") {
+                    ShellExecuteW(0, op.as_ptr(), t.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
             }
         }
     }
@@ -1702,6 +1707,9 @@ unsafe fn refresh_if_changed(h: HWND) {
 
 /// Opens the settings window, or brings the open one to the front.
 pub fn open(ctx: Context) {
+    if !crate::ffi::may_show("the settings") {
+        return;
+    }
     unsafe {
         if let Some(h) = hwnd() {
             refresh_if_changed(h);

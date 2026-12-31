@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.3.x | yes |
+| the latest release | yes |
 | older | no, please update |
 
 ## Reporting a vulnerability

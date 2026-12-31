@@ -3,7 +3,8 @@
 // holds both), so the compiler guards that none is missing; the tests guard that none is empty.
 //
 // The current language is a process-wide setting (`set_lang`, `lang`) chosen at start and when the settings change.
-// Functions with the suffix `_in` take the language as a parameter, so tests never depend on the global.
+// Functions with the suffix `_in` take the language as a parameter. Tests run side by side in one process: there every
+// thread has a language of its own, so a test that switches it does not switch it under another one.
 use crate::config::LangSetting;
 use crate::data::LocalTime;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -14,14 +15,30 @@ pub enum Lang {
     Sk,
 }
 
+#[cfg(not(test))]
 static LANG: AtomicU8 = AtomicU8::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static LANG: AtomicU8 = const { AtomicU8::new(0) };
+}
+
+#[cfg(not(test))]
+fn with_lang<T>(f: impl FnOnce(&AtomicU8) -> T) -> T {
+    f(&LANG)
+}
+
+#[cfg(test)]
+fn with_lang<T>(f: impl FnOnce(&AtomicU8) -> T) -> T {
+    LANG.with(f)
+}
+
 pub fn set_lang(l: Lang) {
-    LANG.store(if l == Lang::Sk { 1 } else { 0 }, Ordering::Relaxed);
+    with_lang(|x| x.store(if l == Lang::Sk { 1 } else { 0 }, Ordering::Relaxed));
 }
 
 pub fn lang() -> Lang {
-    if LANG.load(Ordering::Relaxed) == 1 {
+    if with_lang(|x| x.load(Ordering::Relaxed)) == 1 {
         Lang::Sk
     } else {
         Lang::En
@@ -141,6 +158,69 @@ table! {
     SearchNone => ("No match", "Nič sa nenašlo"),
     SearchSessions => ("{} sessions", "relácie: {}"),
     SearchSearching => ("Searching…", "Hľadám…"),
+    NoteHint => ("Write to this session (Enter)", "Napíš tejto relácii (Enter)"),
+    NoteHintFile => ("Write to this session. It runs in the Claude app, the message goes to {}", "Napíš tejto relácii. Beží v appke Claude, správa pôjde do súboru {}"),
+    NoteWaiting => ("waits for the next step", "čaká na najbližší krok"),
+    NoteWaitingIdle => ("waits: the session stands still now and takes it once it works again", "čaká: relácia teraz stojí, správu dostane, keď bude znova pracovať"),
+    NoteWaitingApp => (
+        "waits: the session is open in the Claude app and cannot be interrupted from here, it takes the message after its next step",
+        "čaká: relácia je otvorená v appke Claude a odtiaľto sa prerušiť nedá, správu dostane po najbližšom kroku"
+    ),
+    NoteWaitingTerminal => (
+        "waits: the session is open in a terminal and cannot be interrupted from here, it takes the message after its next step",
+        "čaká: relácia je otvorená v termináli a odtiaľto sa prerušiť nedá, správu dostane po najbližšom kroku"
+    ),
+    NoteWaitingOther => (
+        "waits: another program holds the session, so it cannot be interrupted from here, it takes the message after its next step",
+        "čaká: reláciu drží iný program, preto sa odtiaľto prerušiť nedá, správu dostane po najbližšom kroku"
+    ),
+    NoteWaitingFixed => (
+        "waits: the session was started with an option that cannot be given again, so it is not interrupted, it takes the message after its next step",
+        "čaká: relácia beží s voľbou, s ktorou sa nedá pokračovať, preto sa neprerušuje, správu dostane po najbližšom kroku"
+    ),
+    NoteNoHook => (
+        "this account does not take messages while it works: it comes only when the session has ended",
+        "tento účet správy počas práce neprijíma: príde, až keď relácia skončí"
+    ),
+    NoteNoHookOpen => (
+        "this account does not take messages while it works: it comes only when the session has been closed",
+        "tento účet správy počas práce neprijíma: príde, až keď sa relácia zatvorí"
+    ),
+    NoteUnknown => ("waits: it cannot be told whether the session runs", "čaká: nedá sa zistiť, či relácia beží"),
+    NoteTrouble => ("could not be interrupted ({}); {}", "prerušiť sa nepodarilo ({}); {}"),
+    NoteUnreadable => ("its process cannot be read", "jej proces sa nedá prečítať"),
+    NoteUnfit => ("it was started with {}, which cannot be given again", "beží s voľbou {}, s ktorou sa nedá pokračovať"),
+    NoteHeldElse => ("it cannot be ruled out that another Claude Code runs it too", "nedá sa vylúčiť, že ju má aj iný Claude Code"),
+    NoteStands => (
+        "the session was stopped and could not be started again ({}). Write to it once more, that wakes it",
+        "relácia stojí, po prerušení sa ju nepodarilo znova spustiť ({}). Napíš jej ešte raz, tým sa zobudí"
+    ),
+    NoteInterrupting => ("interrupts the session, stops its step and its agents", "prerušuje reláciu, zastavuje jej krok aj agentov"),
+    NoteNowStops => (
+        "Send now: stops the running step and the agents at work.",
+        "Poslať hneď: zastaví rozbehnutý krok aj agentov, ktorí práve pracujú."
+    ),
+    NoteNowStopsMany => (
+        "Send now: stops the running step and the agents at work ({}).",
+        "Poslať hneď: zastaví rozbehnutý krok aj agentov, ktorí práve pracujú ({})."
+    ),
+    NoteSendNow => ("Send now", "Poslať hneď"),
+    NoteCancel => ("Cancel", "Zrušiť"),
+    NoteTurnOn => ("Turn on messages…", "Zapnúť správy…"),
+    NoteWaking => ("wakes the session", "budí reláciu"),
+    NoteRead => ("read at {}", "prečítala o {}"),
+    NoteFiled => ("written to {} at {}", "zapísaná do {} o {}"),
+    NoteFailed => ("not delivered: {}", "nedoručená: {}"),
+    NoteUnsure => ("nobody knows whether it arrived", "neisté, či došla"),
+    NoteNoClaude => ("claude.exe was not found on this computer", "claude.exe sa na tomto počítači nenašiel"),
+    NoteNoSession => ("the session is not there any more", "relácia už neexistuje"),
+    NoteNoFolder => ("the folder the session worked in is not there any more", "priečinok, v ktorom relácia pracovala, už neexistuje"),
+    NoteEnded => ("claude ended with code {}", "claude skončil s kódom {}"),
+    NoteNoAnswer => ("the session ended before it answered", "relácia skončila skôr, než odpovedala"),
+    NoteTooOld => ("the session did not take it in 12 hours", "relácia si ju 12 hodín nevzala"),
+    StepsLoading => ("Loading older steps…", "Načítavam staršie kroky…"),
+    StepsFirst => ("Loading steps…", "Načítavam kroky…"),
+    StepsCut => ("the oldest steps are left out", "najstaršie kroky vynechané"),
     NoSteps => ("No steps yet.", "Zatiaľ žiadne kroky."),
     AgentHeader => ("agent: {}", "agent: {}"),
     Running => ("running", "beží"),
@@ -165,6 +245,7 @@ table! {
     MenuLook => ("Look", "Štýl"),
     MenuSettings => ("Settings", "Nastavenia"),
     MenuEnable => ("Enable limits and alerts", "Zapnúť sledovanie využitia a upozornenia"),
+    MenuMessages => ("Messages to working sessions", "Správy pracujúcim reláciám"),
     MenuOpenConfig => ("Open config folder", "Otvoriť priečinok nastavení"),
     MenuQuit => ("Quit", "Ukončiť"),
 
@@ -256,6 +337,17 @@ table! {
         "Limits and alerts are only partly on for {} (missing: {}).\n\nUndo removes the TrayHawk entries from {}, or restores the file as it was when nothing else changed. Backups stay. To turn everything on, use this menu again after Undo.\n\nUndo now?",
         "Sledovanie využitia a upozornenia sú pre {} zapnuté len čiastočne (chýba: {}).\n\nVrátenie odoberie položky TrayHawk z {}, alebo súbor obnoví do pôvodného stavu, ak sa nič iné nezmenilo. Zálohy ostanú. Ak chceš zapnúť všetko, po vrátení použi túto ponuku znova.\n\nVrátiť teraz?"
     ),
+    MsgTitle => ("TrayHawk: messages to working sessions", "TrayHawk: správy pracujúcim reláciám"),
+    MsgBody => (
+        "Sessions of {} do not take messages while they work. TrayHawk can change {}:\n{}\n{}Its sessions then take a message after their next step; those that run usually notice the change by themselves. To undo it: Messages to working sessions in the tray menu.\n\nChange the file now?",
+        "Relácie účtu {} správy počas práce neprijímajú. TrayHawk môže zmeniť {}:\n{}\n{}Relácie potom dostanú správu po najbližšom kroku; bežiace si zmenu zvyčajne všimnú samy. Vrátenie: Správy pracujúcim reláciám v ponuke ikony.\n\nZmeniť súbor teraz?"
+    ),
+    MsgUndoBody => (
+        "Sessions of {} take messages while they work.\n\nUndo takes the TrayHawk message hook out of {}. A message then comes only when a session has ended. Backups stay.\n\nUndo now?",
+        "Relácie účtu {} prijímajú správy počas práce.\n\nVrátenie odoberie háčik TrayHawku na správy z {}. Správa potom príde, až keď relácia skončí. Zálohy ostanú.\n\nVrátiť teraz?"
+    ),
+    MsgDone => ("{}: sessions take messages while they work", "{}: relácie prijímajú správy počas práce"),
+    MsgUndone => ("{}: messages come only when a session has ended", "{}: správy prídu, až keď relácia skončí"),
     MenuPartial => ("{} (partly on)", "{} (čiastočne zapnuté)"),
     SetupDone => ("{}: limits and alerts are on in new Claude Code sessions", "{}: sledovanie využitia a upozornenia platí v nových reláciách Claude Code"),
     UndoDone => ("{}: limits and alerts are off, settings.json is restored", "{}: sledovanie využitia a upozornenia je vypnuté, settings.json je vrátený"),

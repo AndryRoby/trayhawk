@@ -644,6 +644,9 @@ pub fn file_to_open(image: &ImageRef, temp: &Path) -> Option<PathBuf> {
 
 /// Opens the image in the default Windows image viewer (on its own thread so the window does not hang).
 pub fn open(image: ImageRef) {
+    if !crate::ffi::may_show("an image") {
+        return;
+    }
     std::thread::spawn(move || {
         let Some(path) = file_to_open(&image, &std::env::temp_dir()) else { return };
         unsafe {

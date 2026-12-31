@@ -494,6 +494,27 @@ pub fn prepare(temp: &Path, pid: u32, now: i64, frame: Option<u32>) -> io::Resul
         write_file(&crate::history::history_path(&data, &fingerprint(dir)), history.as_bytes(), base - 2 * 3600)?;
     }
 
+    // messages that wait, one for each way a session is held (window::App::demo_reach); the frames of the GIF have none
+    if frame.is_none() {
+        for (dir, id, text) in [
+            (&wdir, 1, "Follow the Windows setting by default, please"),
+            (&pdir, 5, "Leave the RAW files where they are"),
+            (&sdir, 8, "Use the informal \u{201c}du\u{201d}, not \u{201c}Sie\u{201d}"),
+        ] {
+            let id = session_id(id);
+            let account = if id == id1 {
+                &work
+            } else if id == id5 {
+                &personal
+            } else {
+                &api
+            };
+            let ms = (base - 5) * 1000;
+            crate::notes::write_waiting(&data.join("messages"), account, &dir.join(format!("{id}.jsonl")), text, ms)?;
+            set_mtime(&data.join("messages").join(&id).join(format!("{ms}.msg")), base - 5)?;
+        }
+    }
+
     let account =
         |path: &Path, name: &str, order: i64| AccountConfig { name: Some(name.into()), order, order_set: true, ..AccountConfig::new(path.to_path_buf()) };
     let config = Config {

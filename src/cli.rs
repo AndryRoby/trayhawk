@@ -25,6 +25,7 @@ pub const HELP: &str = concat!(
     "usage: trayhawk-cli statusline [--config-dir <folder>] [--then \"<command>\" | --then-base64 <base64>]\n",
     "                               [--then-shell auto|cmd|bash|powershell]\n",
     "       trayhawk-cli hook [--config-dir <folder>]          (run by Claude Code hooks, always exits 0)\n",
+    "       trayhawk-cli message                               (hook that hands over a message written in the window)\n",
     "       trayhawk-cli setup --dir <folder> [--shell bash|powershell] [--yes]\n",
     "       trayhawk-cli undo --dir <folder> [--yes]\n",
     "       trayhawk-cli status --dir <folder>\n",
@@ -87,7 +88,7 @@ pub fn bad_option(args: &[String], known: &[(&str, bool)]) -> Option<String> {
 pub fn refuse(problem: &str) {
     if !ffi::stdout_missing() || ffi::attach_parent_console() {
         print(&format!("{problem}\n\n{HELP}"), true);
-    } else {
+    } else if ffi::may_show(problem) {
         let (text, caption) = (ffi::ws(&format!("{problem}\n\n{WINDOW_USAGE}")), ffi::ws("TrayHawk"));
         unsafe { ffi::MessageBoxW(0, text.as_ptr(), caption.as_ptr(), ffi::MB_ICONERROR | ffi::MB_SETFOREGROUND) };
     }
@@ -124,6 +125,8 @@ pub fn dispatch(args: &[String], exe: Exe) -> Option<i32> {
         Some("statusline") => Some(statusline::run(&args[1..])),
         // Claude Code hooks: always 0, nothing on stdout
         Some("hook") => Some(hooks::run(&args[1..])),
+        // the messages written in the window: prints one only when it waits
+        Some("message") => Some(crate::notes::run(&args[1..])),
         Some(cmd @ ("setup" | "undo" | "status")) => {
             console_for(exe);
             Some(match cmd {

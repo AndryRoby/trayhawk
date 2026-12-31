@@ -177,6 +177,8 @@ pub struct Config {
     /// "Refresh limits now": the program and its arguments, started without a shell (crate::refresh). None or an empty
     /// array = no menu item.
     pub limits_refresh_command: Option<Vec<String>>,
+    /// Messages to a session of the Claude app go to this file, for a session that reads it itself. None: like to any other.
+    pub app_messages_file: Option<PathBuf>,
 }
 
 /// "auto": by `order`, then by the last activity; "manual": by `order` only (set by dragging in the settings).
@@ -224,6 +226,7 @@ impl Default for Config {
             tray_usage_account: None,
             limits_detail: LimitsDetail::Compact,
             limits_refresh_command: None,
+            app_messages_file: None,
         }
     }
 }
@@ -393,6 +396,9 @@ pub fn parse_with(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Co
             _ => return Err("limits_detail: expected \"compact\" or \"full\"".into()),
         };
     }
+    c.app_messages_file = opt_string(&root, "app_messages_file", "app_messages_file")?
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(expand_env_with(s.trim(), env).replace('/', "\\")));
     if let Some(v) = present(&root, "limits_refresh_command") {
         let J::Arr(list) = v else { return Err("limits_refresh_command: expected an array of strings".into()) };
         let mut args = Vec::new();

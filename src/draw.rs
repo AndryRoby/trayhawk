@@ -492,8 +492,6 @@ pub fn glyphs_present(face: &str, chars: &[char]) -> Vec<bool> {
 
 /// The icon file embedded in the program (sizes 16 to 256).
 pub const ICON_BYTES: &[u8] = include_bytes!("../assets/trayhawk.ico");
-/// The same sign in yellow on ink, the tray icon of the Bold look.
-pub const ICON_BOLD_BYTES: &[u8] = include_bytes!("../assets/trayhawk-bold.ico");
 
 /// One image of an .ico file: size in pixels, where its data starts and how long it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

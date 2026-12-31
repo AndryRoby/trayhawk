@@ -3,7 +3,8 @@
 // as a whole: our hooks and the status line are inserted as text, so every other key, its order, the indentation, the
 // line ends and a BOM stay as they were. A backup settings.json.trayhawk-backup-<time> is made first, and a record in
 // <data>\setup\<fingerprint>.json lets Undo restore the exact bytes (or, after later edits by the user, remove only our
-// entries). This is the only module that writes into a Claude config folder, and only settings.json and its backup.
+// entries). This is the only module that writes into a Claude config folder, and only settings.json and its backup. The
+// hook for the messages is a part of its own (setup::messages): asked for, written and undone separately.
 use crate::accounts::fingerprint;
 use crate::json::{self, Member, Span, J};
 use crate::statusline::{self, inside_claude_folder};
@@ -20,6 +21,8 @@ pub const HOOK_TIMEOUT_S: f64 = 5.0;
 const SETTINGS: &str = "settings.json";
 const BACKUP_PREFIX: &str = "settings.json.trayhawk-backup-";
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+pub mod messages;
 
 /// The shell Claude Code runs the status line command in: Git Bash when it finds one, otherwise PowerShell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,14 +141,33 @@ impl SetupStatus {
     }
 }
 
-/// Whether the text has any hook or status line TrayHawk wrote.
-fn text_has_ours(body: &str) -> bool {
-    let Some(v) = json::parse(body) else { return false };
-    let hooks = match v.get("hooks") {
-        J::Obj(m) => m.iter().flat_map(|(_, e)| e.arr()).any(group_has_ours),
-        _ => false,
-    };
-    hooks || v.get("statusLine").get("command").s().is_some_and(is_our_status_line)
+/// One of the two things that are turned on and off on their own: which hook handlers belong to it, and whether the
+/// status line does.
+struct Part {
+    ours: fn(&J) -> bool,
+    status_line: bool,
+}
+
+/// The limits and the waiting alerts.
+const LIMITS: Part = Part { ours: is_our_handler, status_line: true };
+
+impl Part {
+    fn in_group(&self, g: &J) -> bool {
+        g.get("hooks").arr().iter().any(self.ours)
+    }
+    fn in_hooks(&self, v: &J) -> bool {
+        match v.get("hooks") {
+            J::Obj(m) => m.iter().flat_map(|(_, e)| e.arr()).any(|g| self.in_group(g)),
+            _ => false,
+        }
+    }
+    fn in_status_line(&self, v: &J) -> bool {
+        self.status_line && v.get("statusLine").get("command").s().is_some_and(is_our_status_line)
+    }
+    /// Whether the text has anything of this part.
+    fn in_text(&self, body: &str) -> bool {
+        json::parse(body).is_some_and(|v| self.in_hooks(&v) || self.in_status_line(&v))
+    }
 }
 
 // --- Quoting, base64, commands ---
@@ -887,25 +909,31 @@ pub fn enable(dir: &Path, cli: &Path, shell: ShellKind, data: &Path, now: i64) -
 
 /// `enable` with a hook right before settings.json is replaced (tests change the file there).
 pub fn enable_with(dir: &Path, cli: &Path, shell: ShellKind, data: &Path, now: i64, before_replace: &dyn Fn()) -> Result<EnableOutcome, SetupError> {
-    enable_inner(dir, cli, shell, data, now, None, before_replace)
+    let write = Turn { dir, cli, shell, data, now, consented: None, before_replace };
+    enable_inner(&write, &LIMITS, &record_path(data, dir), plan_enable(dir, cli, shell)?)
 }
 
 /// Enables exactly the plan the user agreed to (`consented`, shown in the consent dialog). When settings.json changed
 /// while the dialog was open, nothing is written and the result is ChangedMeanwhile: ask again with a new plan.
 pub fn enable_planned(dir: &Path, cli: &Path, shell: ShellKind, data: &Path, now: i64, consented: &Plan) -> Result<EnableOutcome, SetupError> {
-    enable_inner(dir, cli, shell, data, now, Some(consented), &|| {})
+    let write = Turn { dir, cli, shell, data, now, consented: Some(consented), before_replace: &|| {} };
+    enable_inner(&write, &LIMITS, &record_path(data, dir), plan_enable(dir, cli, shell)?)
 }
 
-fn enable_inner(
-    dir: &Path,
-    cli: &Path,
+/// What every enabling needs besides its plan.
+struct Turn<'a> {
+    dir: &'a Path,
+    cli: &'a Path,
     shell: ShellKind,
-    data: &Path,
+    data: &'a Path,
     now: i64,
-    consented: Option<&Plan>,
-    before_replace: &dyn Fn(),
-) -> Result<EnableOutcome, SetupError> {
-    let plan = plan_enable(dir, cli, shell)?;
+    /// The plan the user agreed to; another one is not written.
+    consented: Option<&'a Plan>,
+    before_replace: &'a dyn Fn(),
+}
+
+fn enable_inner(w: &Turn, part: &Part, rp: &Path, plan: Plan) -> Result<EnableOutcome, SetupError> {
+    let &Turn { dir, cli, shell, data, now, consented, before_replace } = w;
     if consented.is_some_and(|c| c.existed != plan.existed || c.original != plan.original || c.new_bytes != plan.new_bytes) {
         return Err(SetupError::ChangedMeanwhile);
     }
@@ -933,17 +961,16 @@ fn enable_inner(
         added_events: plan.added_events.clone(),
         state: "pending".into(),
     };
-    let rp = record_path(data, dir);
     // Enable again while some of our entries are still there (partly on): the record is completed, not replaced, so
     // Undo still knows the file from before the first Enable
-    let prev = read_record(&rp).filter(|r| r.state == "on");
-    if let Some(p) = prev.filter(|_| split_bom(&plan.original).is_ok_and(|(_, b)| text_has_ours(b))) {
+    let prev = read_record(rp).filter(|r| r.state == "on");
+    if let Some(p) = prev.filter(|_| split_bom(&plan.original).is_ok_and(|(_, b)| part.in_text(b))) {
         rec.status_line_before = plan.status_line_before.clone().or(p.status_line_before.clone());
         rec.hooks_existed = p.hooks_existed;
         let mut events = p.added_events.clone();
         events.extend(plan.added_events.iter().filter(|e| !p.added_events.contains(e)).cloned());
         rec.added_events = events;
-        if first_original_still_holds(dir, &p, &rec, &plan.original) {
+        if first_original_still_holds(dir, part, &p, &rec, &plan.original) {
             rec.existed = p.existed;
             rec.backup = p.backup.clone();
             rec.original_fnv = p.original_fnv.clone();
@@ -952,7 +979,7 @@ fn enable_inner(
     }
     let write_record = |rec: &Record| -> std::io::Result<()> {
         std::fs::create_dir_all(rp.parent().unwrap_or(data))?;
-        statusline::write_atomic(&rp, &record_json(rec, dir, cli, shell, now))
+        statusline::write_atomic(rp, &record_json(rec, dir, cli, shell, now))
     };
     if let Err(e) = write_record(&rec) {
         drop_backup();
@@ -962,12 +989,12 @@ fn enable_inner(
     // compare before writing: the file must still be what the plan was made from
     let now_bytes = read_opt(&plan.settings)?;
     if now_bytes.as_deref() != plan.existed.then_some(plan.original.as_slice()) {
-        let _ = std::fs::remove_file(&rp);
+        let _ = std::fs::remove_file(rp);
         drop_backup();
         return Err(SetupError::ChangedMeanwhile);
     }
     if let Err(e) = write_settings_atomic(dir, &plan.new_bytes) {
-        let _ = std::fs::remove_file(&rp);
+        let _ = std::fs::remove_file(rp);
         drop_backup();
         return Err(SetupError::Write(e.to_string()));
     }
@@ -977,7 +1004,7 @@ fn enable_inner(
         } else {
             let _ = remove_settings(dir);
         }
-        let _ = std::fs::remove_file(&rp);
+        let _ = std::fs::remove_file(rp);
     };
     if std::fs::read(&plan.settings).ok() != Some(plan.new_bytes.clone()) {
         restore();
@@ -993,9 +1020,9 @@ fn enable_inner(
 
 /// True when the file before the first Enable (`prev`) is still what `current` is without our entries, so an exact
 /// Undo to it loses nothing the user changed since. Otherwise Undo removes only our entries.
-fn first_original_still_holds(dir: &Path, prev: &Record, rec: &Record, current: &[u8]) -> bool {
+fn first_original_still_holds(dir: &Path, part: &Part, prev: &Record, rec: &Record, current: &[u8]) -> bool {
     let Ok((_, body)) = split_bom(current) else { return false };
-    let Ok(Some(without)) = plan_remove(body, Some(rec)) else { return false };
+    let Ok(Some(without)) = plan_remove(body, part, Some(rec)) else { return false };
     let Some(without) = json::parse(&without) else { return false };
     if !prev.existed {
         return without == J::Obj(vec![]);
@@ -1013,8 +1040,8 @@ fn first_original_still_holds(dir: &Path, prev: &Record, rec: &Record, current: 
 
 // --- Undo ---
 
-/// The text without our hooks and status line. None when nothing of ours is there.
-fn plan_remove(body: &str, rec: Option<&Record>) -> Result<Option<String>, SetupError> {
+/// The text without the hooks and the status line of `part`. None when nothing of it is there.
+fn plan_remove(body: &str, part: &Part, rec: Option<&Record>) -> Result<Option<String>, SetupError> {
     let (root, open, members, close) = root_members(body)?;
     let mut edits = Vec::new();
     let mut root_removed = vec![false; members.len()];
@@ -1035,7 +1062,7 @@ fn plan_remove(body: &str, rec: Option<&Record>) -> Result<Option<String>, Setup
             let mut g_edits = Vec::new();
             for (gi, g) in groups.iter().enumerate() {
                 let gv = json::parse(&body[g.start..g.end]).ok_or(SetupError::InvalidJson)?;
-                let ours: Vec<bool> = gv.get("hooks").arr().iter().map(is_our_handler).collect();
+                let ours: Vec<bool> = gv.get("hooks").arr().iter().map(part.ours).collect();
                 if !ours.iter().any(|o| *o) {
                     continue;
                 }
@@ -1069,7 +1096,7 @@ fn plan_remove(body: &str, rec: Option<&Record>) -> Result<Option<String>, Setup
             edits.extend(removal_edits(hv.start, ev_close, &s, &e, &ev_removed));
         }
     }
-    if let Some(si) = members.iter().position(|m| m.key == "statusLine") {
+    if let Some(si) = members.iter().position(|m| m.key == "statusLine").filter(|_| part.status_line) {
         if let Some(cmd) = root.get("statusLine").get("command").s().filter(|c| is_our_status_line(c)) {
             found = true;
             let sv = members[si].value;
@@ -1109,11 +1136,7 @@ fn plan_remove(body: &str, rec: Option<&Record>) -> Result<Option<String>, Setup
     // check: valid, nothing of ours left, every other key unchanged
     let v = json::parse(&new).ok_or_else(|| SetupError::Verify("the new text is not valid JSON".into()))?;
     let J::Obj(nm) = &v else { return Err(SetupError::Verify("the new text is not an object".into())) };
-    let hooks_left = match v.get("hooks") {
-        J::Obj(m) => m.iter().flat_map(|(_, e)| e.arr()).any(group_has_ours),
-        _ => false,
-    };
-    if hooks_left || v.get("statusLine").get("command").s().is_some_and(is_our_status_line) {
+    if part.in_hooks(&v) || part.in_status_line(&v) {
         return Err(SetupError::Verify("a TrayHawk entry is left".into()));
     }
     let J::Obj(om) = &root else { return Err(SetupError::InvalidJson) };
@@ -1126,19 +1149,18 @@ fn plan_remove(body: &str, rec: Option<&Record>) -> Result<Option<String>, Setup
 
 /// What Undo would do, without doing it.
 pub fn undo_preview(dir: &Path, data: &Path) -> Result<UndoOutcome, SetupError> {
-    undo_inner(dir, data, false)
+    undo_inner(dir, &LIMITS, &record_path(data, dir), false)
 }
 
 /// Undo: the exact old bytes when settings.json did not change since enabling, otherwise only our entries are removed.
 /// Backups stay.
 pub fn undo(dir: &Path, data: &Path) -> Result<UndoOutcome, SetupError> {
-    undo_inner(dir, data, true)
+    undo_inner(dir, &LIMITS, &record_path(data, dir), true)
 }
 
-fn undo_inner(dir: &Path, data: &Path, apply: bool) -> Result<UndoOutcome, SetupError> {
+fn undo_inner(dir: &Path, part: &Part, rp: &Path, apply: bool) -> Result<UndoOutcome, SetupError> {
     let settings = settings_path(dir)?;
-    let rp = record_path(data, dir);
-    let rec = read_record(&rp).filter(|r| r.state == "on");
+    let rec = read_record(rp).filter(|r| r.state == "on");
     let current = read_opt(&settings)?;
     let unchanged = |cur: &Option<Vec<u8>>| -> Result<(), SetupError> {
         if &read_opt(&settings)? != cur {
@@ -1155,7 +1177,7 @@ fn undo_inner(dir: &Path, data: &Path, apply: bool) -> Result<UndoOutcome, Setup
                 None
             };
             // the exact bytes must not bring our entries back (a record from enabling a partly on file): then remove ours
-            let restores_ours = backup.as_ref().is_some_and(|b| split_bom(b).is_ok_and(|(_, t)| text_has_ours(t)));
+            let restores_ours = backup.as_ref().is_some_and(|b| split_bom(b).is_ok_and(|(_, t)| part.in_text(t)));
             if (r.existed && backup.is_none()) || restores_ours {
                 // the backup is gone, changed or still has our entries: fall through to removing our entries
             } else {
@@ -1165,7 +1187,7 @@ fn undo_inner(dir: &Path, data: &Path, apply: bool) -> Result<UndoOutcome, Setup
                         Some(b) => write_settings_atomic(dir, &b).map_err(|e| SetupError::Write(e.to_string()))?,
                         None => remove_settings(dir).map_err(|e| SetupError::Write(e.to_string()))?,
                     }
-                    let _ = std::fs::remove_file(&rp);
+                    let _ = std::fs::remove_file(rp);
                 }
                 return Ok(UndoOutcome::RestoredExact);
             }
@@ -1174,23 +1196,23 @@ fn undo_inner(dir: &Path, data: &Path, apply: bool) -> Result<UndoOutcome, Setup
     // 2. surgical
     let Some(cur) = &current else {
         if apply {
-            let _ = std::fs::remove_file(&rp);
+            let _ = std::fs::remove_file(rp);
         }
         return Ok(UndoOutcome::NothingToUndo);
     };
     let (bom, body) = split_bom(cur)?;
-    match plan_remove(body, rec.as_ref())? {
+    match plan_remove(body, part, rec.as_ref())? {
         Some(new) => {
             if apply {
                 unchanged(&current)?;
                 write_settings_atomic(dir, format!("{bom}{new}").as_bytes()).map_err(|e| SetupError::Write(e.to_string()))?;
-                let _ = std::fs::remove_file(&rp);
+                let _ = std::fs::remove_file(rp);
             }
             Ok(UndoOutcome::RemovedOurs)
         }
         None => {
             if apply {
-                let _ = std::fs::remove_file(&rp);
+                let _ = std::fs::remove_file(rp);
             }
             Ok(UndoOutcome::NothingToUndo)
         }
@@ -1298,7 +1320,7 @@ pub fn status_with(dir: &Path, shell_now: ShellKind, cli: Option<&Path>) -> Setu
     if v.get("disableAllHooks").is_true() {
         // a warning, but our entries may be there all the same: then Undo stays possible
         let body = json::strip_bom(&text);
-        return SetupStatus::HooksDisabled { ours: text_has_ours(body) };
+        return SetupStatus::HooksDisabled { ours: LIMITS.in_text(body) };
     }
     let mut missing: Vec<String> = EVENTS.iter().filter(|e| !v.get("hooks").get(e).arr().iter().any(group_has_ours)).map(|e| e.to_string()).collect();
     let sl = v.get("statusLine").get("command").s().filter(|c| is_our_status_line(c));

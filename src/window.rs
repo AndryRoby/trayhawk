@@ -15,11 +15,13 @@ use crate::i18n::{self, Key, Lang};
 use crate::limits::{self, LimitWindow, Limits, StatusFile};
 use crate::lists::{self, Level, Run};
 use crate::menu_paint::{self, Menu};
+use crate::notes::{self, Host, Life, Note, Way};
 use crate::pace::{self, History, IconColor, WindowPace};
+use crate::reader::{Ask, News, Out, Reader, Visit};
 use crate::refresh::{self, RefreshError};
 use crate::scrollbar::{self, BarState, Metrics, ScrollState};
 use crate::search::{self, EditKey, NameJob, NameReader, Search, SearchWorker};
-use crate::setup;
+use crate::setup::{self, messages::Takes};
 use crate::thumbnails::{self, Decoder, Request, ThumbCache};
 use crate::tray_menu::{self, MenuCmd, MenuItem};
 use crate::tray_toggle::{self, Action as TrayAction, OnClose, TrayToggle};
@@ -60,6 +62,22 @@ const WM_SEARCH: u32 = WM_APP + 4;
 const WM_REFRESH: u32 = WM_APP + 5;
 /// The names of the sessions of the last days were read.
 const WM_NAMES: u32 = WM_APP + 6;
+/// Steps of the open session came from the reading thread.
+const WM_STEPS: u32 = WM_APP + 7;
+/// The state of a message to a session changed.
+const WM_NOTES: u32 = WM_APP + 8;
+/// The quiet line for writing to the selected session.
+const NOTE_DP: f32 = 44.0;
+/// Opening a session waits this long for its first steps, so the window rarely shows an empty timeline in between.
+const FIRST_STEPS_MS: u64 = 30;
+/// Memory of all sessions kept for going back to them, with the open one.
+const MAX_KEPT_BYTES: usize = 150 * 1024 * 1024;
+/// A timeline up to this many rows is measured whole; of a longer one only what is visible, the rest is estimated.
+const MEASURE_ALL: usize = 150;
+/// Time a drawing spends on searching the steps of the open session; the rest follows with the next drawings.
+const SEARCH_SLICE_MS: u128 = 6;
+/// So long after a new query or session the first match may still move the timeline.
+const SEARCH_JUMP_MS: u128 = 500;
 const HTCLIENT: u32 = 1;
 const DT_EDITCONTROL: u32 = 0x2000;
 const DT_EXPANDTABS: u32 = 0x0040;
@@ -99,6 +117,9 @@ fn ms() -> u64 {
 
 /// Shows the window (even minimized or hidden) and brings it to the front.
 unsafe fn show_window_front(h: HWND) {
+    if !crate::ffi::may_show("the window") {
+        return;
+    }
     ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
     SetForegroundWindow(h);
 }
@@ -182,6 +203,27 @@ impl ListButton {
         match self {
             ListButton::Show(id, _) => id,
             ListButton::Idle => IDLE_LIST,
+        }
+    }
+}
+
+/// A button under a waiting message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteButton {
+    /// Interrupts the session and goes on with the message.
+    Now,
+    Cancel,
+    /// Asks whether the sessions of the account shall take messages while they work.
+    TurnOn,
+}
+
+impl NoteButton {
+    /// The text on it and its key.
+    fn texts(self) -> (&'static str, &'static str) {
+        match self {
+            NoteButton::Now => (i18n::tr(Key::NoteSendNow), "Ctrl+Enter"),
+            NoteButton::Cancel => (i18n::tr(Key::NoteCancel), ""),
+            NoteButton::TurnOn => (i18n::tr(Key::NoteTurnOn), ""),
         }
     }
 }
@@ -346,8 +388,6 @@ struct App {
     pace_key: u64,
     /// The usage tray icon now (number, colour, size; None with the logo) and its handle (0 = the logo).
     usage_icon: Option<IconKey>,
-    /// The logo drawn for this look, and the one the tray shows now.
-    logo: (Look, HICON),
     usage_hicon: HICON,
     /// The tray tooltip as last set.
     tip: String,
@@ -361,7 +401,48 @@ struct App {
     last_activity: Vec<Option<i64>>,
     selected: Option<PathBuf>,
     timeline: Option<Timeline>,
+    /// The line under the steps: its text (kept per session while another one is open) and whether it has the keyboard.
+    note: search::LineEdit,
+    note_on: bool,
+    drafts: HashMap<PathBuf, search::LineEdit>,
+    /// The messages of the selected session, whether a process holds it, and when both were looked up (ms).
+    notes: Vec<Note>,
+    note_life: Life,
+    /// Whether the selected session takes messages while it works (looked up while one waits).
+    note_takes: Takes,
+    /// Agents of it that work right now, looked up while a message waits, and what is known of their transcripts.
+    note_agents: usize,
+    note_agents_seen: HashMap<PathBuf, (i64, u64, bool)>,
+    notes_at: u64,
+    /// The buttons under the waiting messages in the visible part, and the one with the keyboard focus.
+    hits_notes: Vec<(Rect, i64, NoteButton)>,
+    note_focus: Option<(i64, NoteButton)>,
+    /// Where messages are kept (None: nowhere, there is no line), whether some may wait, and the sessions being woken.
+    notes_root: Option<PathBuf>,
+    notes_wait: bool,
+    /// One entry for every thread that follows a session: one that is interrupted has two for a moment.
+    waking: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    /// The reading thread of the open session, and what the threads found.
+    visit: Option<Visit>,
+    steps_out: Out,
+    steps_in: std::sync::mpsc::Receiver<(u64, News)>,
+    timeline_id: u64,
+    /// Sessions left lately with the steps read so far, the last one at the end.
+    kept: Vec<Timeline>,
     row_heights: Vec<i32>,
+    /// Which heights are measured; the others are estimated from the length of the text.
+    row_exact: Vec<bool>,
+    /// Average width of a character and height of a line of the step font (0: nothing was drawn yet).
+    row_letter: (f32, i32),
+    /// Rows whose text matches the search, from `searched` on; whether the first match is still to be shown.
+    row_matches: Vec<usize>,
+    searched: std::ops::Range<usize>,
+    search_first: bool,
+    search_since: std::time::Instant,
+    /// The number of the current matching row.
+    search_seq: Option<u64>,
+    /// Where the anchor row was last.
+    anchor_index: usize,
     row_heights_key: (i32, u32),
     /// Equal steps in a row drawn as one (lists::merge_runs), for this transcript, version and number of rows.
     row_runs: Vec<Run>,
@@ -640,10 +721,8 @@ fn wrap_text(text: &str, width: i32, measure: &dyn Fn(&str) -> i32) -> Vec<Strin
 
 impl Drop for App {
     fn drop(&mut self) {
-        for h in [self.usage_hicon, self.logo.1] {
-            if h != 0 {
-                unsafe { DestroyIcon(h) };
-            }
+        if self.usage_hicon != 0 {
+            unsafe { DestroyIcon(self.usage_hicon) };
         }
     }
 }
@@ -671,6 +750,7 @@ impl App {
             search.edit.insert(q);
             search.set_query();
         }
+        let steps = std::sync::mpsc::sync_channel(8);
         let mut app = App {
             hwnd,
             scale,
@@ -701,7 +781,6 @@ impl App {
             paces: HashMap::new(),
             pace_key: 0,
             usage_icon: None,
-            logo: (Look::Calm, 0),
             usage_hicon: 0,
             tip: APP_NAME.to_string(),
             refresh_rx: None,
@@ -715,7 +794,37 @@ impl App {
             last_activity: Vec::new(),
             selected: None,
             timeline: None,
+            note: search::LineEdit { cap: notes::MAX_NOTE, ..Default::default() },
+            note_on: false,
+            drafts: HashMap::new(),
+            notes: Vec::new(),
+            note_life: Life::Unknown,
+            note_takes: Takes::default(),
+            note_agents: 0,
+            note_agents_seen: HashMap::new(),
+            notes_at: 0,
+            hits_notes: Vec::new(),
+            note_focus: None,
+            notes_root: match &v.demo {
+                Some(d) => Some(d.data.join("messages")),
+                None => notes::root(),
+            },
+            notes_wait: true,
+            waking: Arc::default(),
+            visit: None,
+            steps_out: steps.0,
+            steps_in: steps.1,
+            timeline_id: 0,
+            kept: Vec::new(),
             row_heights: Vec::new(),
+            row_exact: Vec::new(),
+            row_letter: (0.0, 0),
+            row_matches: Vec::new(),
+            searched: 0..0,
+            search_first: false,
+            search_since: std::time::Instant::now(),
+            search_seq: None,
+            anchor_index: 0,
             row_heights_key: (0, 0),
             row_runs: Vec::new(),
             row_runs_key: None,
@@ -945,7 +1054,7 @@ impl App {
 
     /// A session of the list, or an older one the search can show.
     fn session(&self, path: &Path) -> Option<&Session> {
-        self.sessions.iter().chain(&self.older).find(|s| s.path == path)
+        self.sessions.iter().chain(self.scanner.asides()).chain(&self.older).find(|s| s.path == path)
     }
 
     /// What the search shows for the words typed now: accounts in the order of the list, in each the sessions at work,
@@ -961,7 +1070,7 @@ impl App {
         let words = &self.search.words;
         let folds = &mut self.title_folds;
         let mut found = Found::default();
-        for s in self.sessions.iter().chain(&self.older) {
+        for s in self.sessions.iter().chain(self.scanner.asides()).chain(&self.older) {
             let fold = match folds.get_mut(&s.path) {
                 Some(f) if f.0 == s.title => &*f,
                 _ => {
@@ -985,11 +1094,729 @@ impl App {
         self.found = found;
     }
 
-    /// Reads the timeline of the session just selected (a test without a window has no files behind its sessions).
+    /// Opens the session just selected (a test without a window has no files behind its sessions).
     fn load_selected(&mut self) {
         if self.hwnd != 0 {
-            self.tick();
+            self.open_selected();
         }
+    }
+
+    /// The session that was open stays in memory with what was read of it; its reading stops.
+    fn leave(&mut self) {
+        self.visit = None;
+        let draft = std::mem::replace(&mut self.note, search::LineEdit { cap: notes::MAX_NOTE, ..Default::default() });
+        if let Some(path) = self.selected.clone().filter(|_| !draft.text.is_empty()) {
+            self.drafts.insert(path, draft);
+        }
+        self.note_on = false;
+        self.note_focus = None;
+        self.notes.clear();
+        self.note_life = Life::Unknown;
+        (self.note_agents, self.note_agents_seen) = (0, HashMap::new());
+        if let Some(tl) = self.timeline.take().filter(|tl| tl.reader.is_some() && !tl.rows.is_empty()) {
+            self.kept.push(tl);
+            self.drop_kept();
+        }
+        self.row_heights.clear();
+        self.row_exact.clear();
+        self.row_runs.clear();
+        self.row_runs_key = None;
+        self.row_matches.clear();
+        self.searched = 0..0;
+    }
+
+    // --- Messages to a session ---
+
+    fn note_h(&self) -> i32 {
+        if self.notes_root.is_some() && self.selected.is_some() {
+            self.dp(NOTE_DP)
+        } else {
+            0
+        }
+    }
+
+    fn note_rect(&self) -> Rect {
+        let h = self.note_h();
+        rect(self.left_width(), self.height - h, self.width - self.left_width(), h)
+    }
+
+    /// The messages and the process of the selected session, at most every two seconds (`now`: at once). True on change.
+    fn look_up_notes(&mut self, now: bool) -> bool {
+        let (Some(root), Some(path)) = (self.notes_root.clone(), self.selected.clone()) else { return false };
+        if !now && ms().saturating_sub(self.notes_at) < 2000 {
+            return self.put_notes();
+        }
+        self.notes_at = ms();
+        let list = notes::list(&root, &path);
+        let waits = list.iter().any(|n| n.state == notes::State::Waiting);
+        let (life, takes) = self.reach(&path, waits);
+        let agents = if waits { self.agents_at_work(&path) } else { 0 };
+        let changed = (&self.notes, self.note_life, self.note_takes, self.note_agents) != (&list, life, takes, agents);
+        (self.notes, self.note_life, self.note_takes, self.note_agents) = (list, life, takes, agents);
+        let kept: HashSet<i64> = self.notes.iter().map(|n| n.ms).collect();
+        let gone = self.timeline.as_mut().is_some_and(|tl| tl.drop_notes(&kept));
+        if gone {
+            self.align_rows();
+        }
+        if changed {
+            // the lines under the messages are others now
+            if let Some(tl) = &self.timeline {
+                let rows = tl.rows.iter().zip(&mut self.row_exact);
+                rows.filter(|(r, _)| matches!(r.step.kind, StepKind::Note(_))).for_each(|(_, exact)| *exact = false);
+            }
+        }
+        self.put_notes() || changed || gone
+    }
+
+    /// How many agents "Send now" would end.
+    fn agents_at_work(&mut self, path: &Path) -> usize {
+        let Some(s) = self.session(path) else { return 0 };
+        if self.demo.is_some() {
+            return if s.is_running(now()) { s.agents.len() } else { 0 };
+        }
+        let Some(u) = self.accounts.get(s.account) else { return 0 };
+        match notes::holder(&u.dir, path) {
+            notes::Found::Held(h) if h.host == Host::Print => {
+                crate::steps::working_agents(path, crate::steps::unix(h.start), now(), &mut self.note_agents_seen)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether a session runs: it wrote something a moment ago, or, for the open one, its process is at a step that takes
+    /// longer.
+    fn runs(&self, s: &Session, t: i64) -> bool {
+        let at_it = matches!(self.note_life, Life::Runs { host: Host::Print | Host::Fixed, .. } | Life::Runs { busy: true, .. });
+        s.is_running(t) || at_it && self.demo.is_none() && self.selected.as_ref() == Some(&s.path)
+    }
+
+    /// Who holds a session and, when a message waits for it, whether it takes messages while it works.
+    fn reach(&self, path: &Path, waits: bool) -> (Life, Takes) {
+        let Some(s) = self.session(path) else { return (Life::Unknown, Takes::No) };
+        let Some(u) = self.accounts.get(s.account) else { return (Life::Unknown, Takes::No) };
+        if self.demo.is_some() {
+            return self.demo_reach(s, u);
+        }
+        let found = notes::holder(&u.dir, path);
+        let takes = match &found {
+            notes::Found::Held(h) if waits && h.account_hooks => setup::messages::takes(&u.dir, h.cwd.as_deref()),
+            // started so that the hooks of the account do not count: turning them on would not help
+            notes::Found::Held(h) if waits => match setup::messages::takes(Path::new(""), h.cwd.as_deref()) {
+                Takes::Yes => Takes::Yes,
+                _ => Takes::Off,
+            },
+            _ => Takes::No,
+        };
+        (found.life(), takes)
+    }
+
+    /// The made-up sessions: one is held by a script and takes messages, one is open in a terminal, and the account with the
+    /// API key does not take messages yet.
+    fn demo_reach(&self, s: &Session, u: &Account) -> (Life, Takes) {
+        if !s.is_running(now()) && self.session_wait(s, now()).is_none() {
+            return (Life::Gone, Takes::No);
+        }
+        let (host, takes) = match u.dir.file_name().and_then(|n| n.to_str()) {
+            Some("personal") => (Host::Terminal, Takes::Yes),
+            Some("api-key") => (Host::Print, Takes::No),
+            _ => (Host::Print, Takes::Yes),
+        };
+        (Life::Runs { host, busy: true, account_hooks: true }, takes)
+    }
+
+    /// The demo is alive: its working session reads a message after a while.
+    fn demo_notes(&mut self, t: i64) {
+        let (Some(root), Some(path)) = (self.notes_root.clone(), self.selected.clone()) else { return };
+        let reads = matches!((self.note_life, self.note_takes), (Life::Runs { host: Host::Print, .. }, Takes::Yes) | (Life::Gone, _));
+        if self.demo.is_some() && reads && self.notes.iter().any(|n| n.state == notes::State::Waiting && t * 1000 - n.ms > 20_000) {
+            notes::read_all(&root, &path, t * 1000);
+            self.look_up_notes(true);
+        }
+    }
+
+    /// Messages take their place among the steps once these are read that far back.
+    fn put_notes(&mut self) -> bool {
+        let Some(tl) = self.timeline.as_mut() else { return false };
+        let oldest = tl.rows.first().map(|r| r.step.time);
+        if tl.loading && oldest.is_none() {
+            return false;
+        }
+        let mut rows = Vec::new();
+        for n in &self.notes {
+            let time = n.ms / 1000;
+            if !tl.notes.contains(&n.ms) && (!tl.loading || oldest.is_some_and(|t| t <= time)) {
+                rows.push(crate::data::Row::new(Step { time, kind: StepKind::Note(n.ms), icon: icons::PROMPT, text: n.text.clone(), image: None }, None));
+            }
+        }
+        if rows.is_empty() {
+            return false;
+        }
+        for r in rows {
+            if let StepKind::Note(ms) = r.step.kind {
+                tl.notes.insert(ms);
+            }
+            tl.merge(crate::reader::Batch { rows: vec![r], ..Default::default() });
+        }
+        self.align_rows();
+        true
+    }
+
+    /// The small line under a message, and whether it is a failure.
+    fn note_state(&self, number: i64) -> (String, bool) {
+        let Some(n) = self.notes.iter().find(|n| n.ms == number) else { return (String::new(), false) };
+        let at = |ms: i64| {
+            let c = local_time(ms / 1000);
+            format!("{}:{:02}", c.h, c.m)
+        };
+        let file = || self.config.app_messages_file.as_deref().and_then(Path::file_name).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        match notes::shown_state(n, notes::now_ms()) {
+            notes::State::Waiting => match &n.trouble {
+                Some(why) => (i18n::trf(Key::NoteTrouble, &[why, self.note_waits()]), true),
+                None => (self.note_waits().into(), false),
+            },
+            notes::State::Taken => {
+                let key = match n.way {
+                    Way::Hook => Key::NoteWaiting,
+                    Way::Wake => Key::NoteWaking,
+                    Way::Now => Key::NoteInterrupting,
+                };
+                (i18n::tr(key).into(), false)
+            }
+            notes::State::Read(ms) => (i18n::trf(Key::NoteRead, &[&at(ms)]), false),
+            notes::State::Filed(ms) => (i18n::trf(Key::NoteFiled, &[&file(), &at(ms)]), false),
+            notes::State::Failed(why) if why.is_empty() => (i18n::tr(Key::NoteUnsure).into(), true),
+            notes::State::Failed(why) => (i18n::trf(Key::NoteFailed, &[&why]), true),
+        }
+    }
+
+    /// When a waiting message comes, and why it cannot come at once where that is so.
+    fn note_waits(&self) -> &'static str {
+        i18n::tr(match (self.note_life, self.note_takes) {
+            (Life::Gone, _) => Key::NoteWaking,
+            (Life::Unknown, _) => Key::NoteUnknown,
+            (Life::Runs { host: Host::App, .. }, _) if self.config.app_messages_file.is_some() => Key::NoteWaiting,
+            (Life::Runs { host: Host::Print | Host::Fixed, .. }, Takes::No | Takes::Off) => Key::NoteNoHook,
+            (Life::Runs { .. }, Takes::No | Takes::Off) => Key::NoteNoHookOpen,
+            (Life::Runs { busy: false, .. }, _) => Key::NoteWaitingIdle,
+            (Life::Runs { host, .. }, _) => match host {
+                Host::Print => Key::NoteWaiting,
+                Host::App => Key::NoteWaitingApp,
+                Host::Terminal => Key::NoteWaitingTerminal,
+                Host::Other => Key::NoteWaitingOther,
+                Host::Fixed => Key::NoteWaitingFixed,
+            },
+        })
+    }
+
+    /// The buttons under a message: only what really works for its session.
+    fn note_buttons(&self, number: i64) -> Vec<NoteButton> {
+        let waits = self.notes.iter().any(|n| n.ms == number && n.state == notes::State::Waiting);
+        let Life::Runs { host, .. } = self.note_life else {
+            return if waits && self.note_life == Life::Unknown { vec![NoteButton::Cancel] } else { Vec::new() };
+        };
+        if !waits {
+            return Vec::new();
+        }
+        let mut v = Vec::new();
+        if host == Host::Print {
+            v.push(NoteButton::Now);
+        }
+        v.push(NoteButton::Cancel);
+        if self.note_takes == Takes::No && !(host == Host::App && self.config.app_messages_file.is_some()) {
+            v.push(NoteButton::TurnOn);
+        }
+        v
+    }
+
+    /// The lines under a message and the height of all of it, buttons too. Without a canvas the width of a text is
+    /// estimated.
+    fn note_lines(&self, number: i64, width: i32, p: Option<&Canvas>) -> (Vec<String>, bool, i32) {
+        let (state, failed) = self.note_state(number);
+        let measure = |s: &str| match p {
+            Some(p) => p.text_width(&self.fonts.small, s),
+            None => (s.chars().count() as f32 * self.row_letter.0 * 0.86) as i32,
+        };
+        let mut lines = wrap_text(&state, width, &measure);
+        if self.note_buttons(number).contains(&NoteButton::Now) {
+            let n = self.note_agents;
+            let stops = if n == 0 { i18n::tr(Key::NoteNowStops).to_string() } else { i18n::trf(Key::NoteNowStopsMany, &[&n.to_string()]) };
+            lines.extend(wrap_text(&stops, width, &measure));
+        }
+        let buttons = self.note_places(number, width, p).last().map_or(0, |(_, r)| r.y + self.dp(32.0));
+        let h = lines.len().max(1) as i32 * self.dp(18.0) + self.dp(2.0) + buttons;
+        (lines, failed, h)
+    }
+
+    /// The buttons under a message and their places below its lines, in as many rows as they need.
+    fn note_places(&self, number: i64, width: i32, p: Option<&Canvas>) -> Vec<(NoteButton, Rect)> {
+        let wide = |font: &Font, s: &str| match p {
+            Some(p) => p.text_width(font, s),
+            None => (s.chars().count() as f32 * self.row_letter.0) as i32,
+        };
+        let (mut x, mut y) = (0, 0);
+        let mut out = Vec::new();
+        for b in self.note_buttons(number) {
+            let (text, key) = b.texts();
+            let w = 2 * self.dp(10.0) + wide(&self.fonts.small_bold, text) + if key.is_empty() { 0 } else { self.dp(8.0) + wide(&self.fonts.small, key) };
+            if x > 0 && x + w > width {
+                (x, y) = (0, y + self.dp(32.0));
+            }
+            out.push((b, rect(x, y, w, self.dp(26.0))));
+            x += w + self.dp(8.0);
+        }
+        out
+    }
+
+    /// Presses a button under a message.
+    fn press_note(&mut self, number: i64, b: NoteButton) {
+        match b {
+            NoteButton::Now => {
+                self.send_now();
+            }
+            NoteButton::Cancel => {
+                if let (Some(root), Some(path)) = (self.notes_root.clone(), self.selected.clone()) {
+                    notes::cancel(&root, &path, number);
+                    self.look_up_notes(true);
+                }
+            }
+            // asks in a box of its own, outside of this borrow
+            NoteButton::TurnOn if self.hwnd != 0 => {
+                unsafe { PostMessageW(self.hwnd, WM_NOTES, 1, 0) };
+            }
+            NoteButton::TurnOn => {}
+        }
+        self.note_focus = None;
+    }
+
+    /// Interrupts the session and goes on with its waiting messages. False: there is none, or the session is not one that
+    /// can be interrupted.
+    fn send_now(&mut self) -> bool {
+        let Some(root) = self.notes_root.clone() else { return false };
+        let Some(first) = self.notes.iter().find(|n| n.state == notes::State::Waiting).cloned() else { return false };
+        if !matches!(self.note_life, Life::Runs { host: Host::Print, .. }) {
+            return false;
+        }
+        if self.demo.is_some() {
+            notes::read_all(&root, &first.transcript, now() * 1000);
+            self.look_up_notes(true);
+        } else if self.hwnd != 0 {
+            self.follow(first.transcript.clone(), move |tell| crate::interrupt::send_now(&root, &first, tell));
+        }
+        true
+    }
+
+    /// Runs what ends or starts a session on a thread of its own; until it is through, nothing else starts that session.
+    fn follow(&mut self, transcript: PathBuf, what: impl FnOnce(&dyn Fn()) + Send + 'static) {
+        let list = |w: &std::sync::Mutex<Vec<PathBuf>>, f: &dyn Fn(&mut Vec<PathBuf>)| f(&mut w.lock().unwrap_or_else(|e| e.into_inner()));
+        list(&self.waking, &|w| w.push(transcript.clone()));
+        self.notes_wait = true;
+        let (waking, hwnd) = (self.waking.clone(), self.hwnd);
+        std::thread::spawn(move || {
+            let tell = || {
+                unsafe { PostMessageW(hwnd, WM_NOTES, 0, 0) };
+            };
+            what(&tell);
+            list(&waking, &|w| {
+                if let Some(i) = w.iter().position(|t| *t == transcript) {
+                    w.remove(i);
+                }
+            });
+            tell();
+        });
+    }
+
+    /// Tab, Enter, Space and Esc while a button under a message has the focus.
+    fn note_focus_key(&mut self, vk: usize, shift: bool) -> bool {
+        let Some(focus) = self.note_focus else { return false };
+        let all = self.all_note_buttons();
+        let Some(at) = all.iter().position(|b| *b == focus) else {
+            self.note_focus = None;
+            return false;
+        };
+        match vk {
+            VK_TAB if shift && at == 0 => (self.note_focus, self.note_on) = (None, true),
+            VK_TAB if !shift && at + 1 == all.len() => {
+                // on to the buttons of the lists
+                self.note_focus = None;
+                return self.list_key(vk, shift);
+            }
+            VK_TAB => self.focus_note(all[if shift { at - 1 } else { at + 1 }]),
+            VK_RETURN | VK_SPACE => self.press_note(focus.0, focus.1),
+            VK_ESCAPE => self.note_focus = None,
+            _ => return false,
+        }
+        true
+    }
+
+    fn all_note_buttons(&self) -> Vec<(i64, NoteButton)> {
+        self.notes.iter().flat_map(|n| self.note_buttons(n.ms).into_iter().map(|b| (n.ms, b))).collect()
+    }
+
+    /// Gives a button the focus and brings its message into view.
+    fn focus_note(&mut self, b: (i64, NoteButton)) {
+        self.note_focus = Some(b);
+        self.focus_panel = Panel::Right;
+        if !self.hits_notes.iter().any(|(_, ms, x)| (*ms, *x) == b) {
+            let row = self.timeline.as_ref().and_then(|tl| tl.rows.iter().position(|r| r.step.kind == StepKind::Note(b.0)));
+            if let Some(i) = row {
+                self.go_to_row(i, self.right_metrics().viewport / 3);
+            }
+        }
+    }
+
+    /// Enter in the line: the message is kept and goes its way; the line stays where it is.
+    fn send_note(&mut self) {
+        let text = self.note.text.trim().to_string();
+        let (Some(root), Some(path)) = (self.notes_root.clone(), self.selected.clone()) else { return };
+        let Some(dir) = self.session(&path).and_then(|s| self.accounts.get(s.account)).map(|u| u.dir.clone()) else { return };
+        if text.is_empty() {
+            return;
+        }
+        // when it cannot be kept, the text stays in the line
+        if notes::send(&root, &dir, &path, &text).is_ok() {
+            self.note.clear();
+            self.notes_wait = true;
+            self.follow_end = true;
+            self.look_up_notes(true);
+            self.deliver_notes();
+            self.look_up_notes(true);
+        }
+    }
+
+    /// Hands over what no hook will: a finished session is woken, one of the Claude app has its file. Running sessions
+    /// take their messages themselves.
+    fn deliver_notes(&mut self) {
+        let Some(root) = self.notes_root.clone().filter(|_| self.notes_wait && self.demo.is_none() && self.hwnd != 0) else { return };
+        let waking = self.waking.clone();
+        let open = notes::recover(&root, &|t| waking.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|w| w == t));
+        let list = notes::waiting(&root);
+        self.notes_wait = open || !list.is_empty();
+        for n in list {
+            if self.waking.lock().unwrap_or_else(|e| e.into_inner()).contains(&n.transcript) {
+                continue;
+            }
+            if notes::now_ms() - n.ms > notes::TOO_OLD_MS {
+                notes::give_up(&root, &n, i18n::tr(Key::NoteTooOld));
+                continue;
+            }
+            match notes::life(&n.config_dir, &n.transcript) {
+                Life::Runs { host: Host::App, .. } => {
+                    if let Some(file) = &self.config.app_messages_file {
+                        let title = self.session(&n.transcript).map(|s| s.title.clone()).unwrap_or_default();
+                        notes::to_file(&root, &n, &title, file);
+                    }
+                }
+                Life::Gone => {
+                    let (root, home) = (root.clone(), self.home.clone());
+                    self.follow(n.transcript.clone(), move |tell| {
+                        let path = std::env::var_os("PATH").unwrap_or_default();
+                        let exe = notes::find_claude(&path, home.as_deref(), &|p: &Path| p.is_file());
+                        notes::wake(&root, &n, home.as_deref(), exe, tell);
+                    });
+                }
+                Life::Runs { .. } | Life::Unknown => {}
+            }
+        }
+    }
+
+    /// Keys while the line has the keyboard.
+    fn note_key(&mut self, vk: usize, ctrl: bool) -> bool {
+        const VK_A: usize = 0x41;
+        const VK_V: usize = 0x56;
+        // Ctrl+Enter: what is typed goes at once, or what already waits; where a session cannot be interrupted it is Enter
+        if vk == VK_RETURN && ctrl && !self.search.open && self.note_h() > 0 {
+            if self.note_on {
+                self.send_note();
+            }
+            return self.send_now() || self.note_on;
+        }
+        if !self.note_on {
+            // Enter goes to the line when nothing else wants it
+            if vk == VK_RETURN && !ctrl && !self.search.open && self.list_focus.is_none() && self.note_h() > 0 {
+                self.note_on = true;
+                return true;
+            }
+            return false;
+        }
+        let key = match vk {
+            VK_ESCAPE => {
+                self.note_on = false;
+                return true;
+            }
+            VK_RETURN => {
+                self.send_note();
+                return true;
+            }
+            VK_A if ctrl => {
+                self.note.select_all();
+                return true;
+            }
+            VK_V if ctrl => {
+                if let Some(s) = clipboard_text(self.hwnd) {
+                    self.note.insert(&s.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+                return true;
+            }
+            VK_BACK if ctrl => EditKey::CtrlBack,
+            VK_BACK => EditKey::Back,
+            VK_DELETE => EditKey::Delete,
+            VK_LEFT if ctrl => EditKey::CtrlLeft,
+            VK_LEFT => EditKey::Left,
+            VK_RIGHT if ctrl => EditKey::CtrlRight,
+            VK_RIGHT => EditKey::Right,
+            VK_HOME => EditKey::Home,
+            VK_END => EditKey::End,
+            VK_TAB => {
+                self.note_on = false;
+                let first = self.all_note_buttons().first().copied();
+                first.into_iter().for_each(|b| self.focus_note(b));
+                return first.is_some();
+            }
+            _ => return false,
+        };
+        self.note.key(key);
+        true
+    }
+
+    fn draw_note(&self, p: &Canvas) {
+        let o = self.note_rect();
+        if o.h == 0 {
+            return;
+        }
+        let th = self.theme;
+        p.fill(o, th.background);
+        let x = o.x + self.dp(28.0);
+        let w = o.w - self.dp(56.0);
+        p.fill(rect(o.x + self.dp(16.0), o.y, o.w - self.dp(32.0), 1), th.line);
+        let line = rect(x, o.y + self.dp(6.0), w, o.h - self.dp(12.0));
+        let file = self.config.app_messages_file.as_deref().filter(|_| matches!(self.note_life, Life::Runs { host: Host::App, .. }));
+        let hint = match file.and_then(Path::file_name) {
+            Some(f) => i18n::trf(Key::NoteHintFile, &[&f.to_string_lossy()]),
+            None => i18n::tr(Key::NoteHint).to_string(),
+        };
+        if self.note_on {
+            let radius = self.dp(6.0) as f32;
+            p.round_rect(line, radius, th.field);
+            p.round_rect_outline(line, radius, self.scale.max(1.0), th.outline);
+        }
+        self.draw_edit(p, &th, &self.note, self.note_on, &hint, rect(x + self.dp(10.0), line.y, w - self.dp(20.0), line.h));
+    }
+
+    /// Lets go of the sessions left longest ago when all together take too much memory.
+    fn drop_kept(&mut self) {
+        let open = self.timeline.as_ref().map_or(0, |tl| tl.bytes);
+        while !self.kept.is_empty() && open + self.kept.iter().map(|tl| tl.bytes).sum::<usize>() > MAX_KEPT_BYTES {
+            self.kept.remove(0);
+        }
+    }
+
+    /// Shows the selected session: what is known of it at once, its newest steps as soon as they are read. The older ones
+    /// follow as long as it is open.
+    fn open_selected(&mut self) {
+        let Some(v) = self.selected.clone() else { return };
+        if self.timeline.as_ref().is_some_and(|tl| tl.path == v) {
+            return;
+        }
+        self.leave();
+        if let Some(d) = self.drafts.remove(&v) {
+            self.note = d;
+        }
+        let mut tl = match self.kept.iter().position(|tl| tl.path == v) {
+            Some(i) => self.kept.remove(i),
+            None => {
+                self.timeline_id += 1;
+                Timeline::with_reader(self.timeline_id, Reader::new(&v), &v)
+            }
+        };
+        (tl.loading, tl.reordered) = (true, true);
+        let first = Ask { agents: self.scanner.agent_times(&v), changed: None };
+        self.visit = tl.reader.clone().map(|r| Visit::start(tl.id, r, first, self.steps_out.clone(), self.hwnd, WM_STEPS));
+        let empty = tl.rows.is_empty();
+        self.timeline = Some(tl);
+        if empty {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(FIRST_STEPS_MS);
+            while self.timeline.as_ref().is_some_and(|tl| tl.rows.is_empty() && tl.loading) {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                let Ok((id, news)) = self.steps_in.recv_timeout(left) else { break };
+                self.take_news(id, news);
+            }
+        }
+        self.settle();
+        self.look_up_notes(true);
+    }
+
+    /// Without a window nobody is told about new steps: waits until everything is read.
+    fn settle(&mut self) {
+        while self.hwnd == 0 && self.visit.is_some() && self.timeline.as_ref().is_some_and(|tl| tl.loading) {
+            let Ok((id, news)) = self.steps_in.recv_timeout(std::time::Duration::from_secs(30)) else { break };
+            self.take_news(id, news);
+        }
+    }
+
+    /// Steps from the reading thread (WM_STEPS); true when the open session shows something new. While the thumb of the
+    /// timeline is dragged they wait, so the thumb stays under the mouse.
+    fn take_steps(&mut self) -> bool {
+        if matches!(self.drag, Some((Panel::Right, _))) {
+            return false;
+        }
+        let mut changed = false;
+        while let Ok((id, news)) = self.steps_in.try_recv() {
+            changed |= self.take_news(id, news);
+        }
+        changed
+    }
+
+    fn take_news(&mut self, id: u64, news: News) -> bool {
+        let open = self.timeline.as_ref().is_some_and(|tl| tl.id == id && tl.reader.is_some());
+        let Some(tl) = (if open { self.timeline.as_mut() } else { self.kept.iter_mut().find(|tl| tl.id == id) }) else { return false };
+        let changed = match news {
+            News::Steps(b) => tl.merge(b),
+            News::Idle(cut) => {
+                tl.cut = cut;
+                std::mem::take(&mut tl.loading)
+            }
+        };
+        if !open {
+            return false;
+        }
+        let images = std::mem::take(&mut tl.images_changed);
+        self.changed_images.extend(images.iter().map(image_id));
+        if changed {
+            self.align_rows();
+            self.drop_kept();
+            self.put_notes();
+        }
+        changed
+    }
+
+    /// Heights, runs and matches follow the rows after the timeline changed: rows added above move them along, new rows are
+    /// estimated until they are drawn, and what is read stays in its place.
+    fn align_rows(&mut self) {
+        let Some(tl) = self.timeline.as_mut() else { return };
+        let k = std::mem::take(&mut tl.prepended);
+        let reordered = std::mem::take(&mut tl.reordered);
+        let n = tl.rows.len();
+        if reordered || self.row_heights.len() + k > n {
+            self.row_heights.clear();
+            self.row_exact.clear();
+            self.row_matches.clear();
+            self.searched = 0..0;
+        } else if k > 0 {
+            if !self.row_runs.is_empty() {
+                self.row_runs.iter_mut().for_each(|r| r.last += k as u32);
+                self.row_runs.splice(0..0, std::iter::repeat_n(Run { count: 1, last: 0 }, k));
+            }
+            if !self.row_heights.is_empty() {
+                self.row_heights.splice(0..0, std::iter::repeat_n(0, k));
+                self.row_exact.splice(0..0, std::iter::repeat_n(false, k));
+                self.row_exact[k] = false;
+            }
+            self.row_matches.iter_mut().chain(&mut self.search.rows).for_each(|i| *i += k);
+            self.searched = self.searched.start + k..self.searched.end + k;
+            self.anchor_index += k;
+        }
+        self.update_runs();
+        if self.row_letter.1 == 0 {
+            return;
+        }
+        for i in std::mem::take(&mut self.row_runs_changed) {
+            if i < self.row_heights.len() {
+                self.row_heights[i] = self.estimated_height(i);
+                self.row_exact[i] = false;
+            }
+        }
+        if k > 0 && k < self.row_heights.len() {
+            for i in 0..=k {
+                self.row_heights[i] = self.estimated_height(i);
+            }
+        }
+        for i in self.row_heights.len()..n {
+            let h = self.estimated_height(i);
+            self.row_heights.push(h);
+            self.row_exact.push(false);
+        }
+        self.place();
+    }
+
+    /// The scroll position from the anchor row, or the end of the timeline.
+    fn place(&mut self) {
+        let max = self.right_metrics().max();
+        if self.follow_end {
+            self.anchor = None;
+            self.right.offset = max;
+        } else if let Some((id, indent)) = self.anchor {
+            let Some(tl) = self.timeline.as_ref() else { return };
+            let at = self.anchor_index;
+            let found = if tl.rows.get(at).is_some_and(|r| r.seq() == id) { Some(at) } else { tl.rows.iter().position(|r| r.seq() == id) };
+            if let Some(i) = found.filter(|&i| i <= self.row_heights.len()) {
+                self.anchor_index = i;
+                self.right.offset = self.row_heights[..i].iter().sum::<i32>() + indent;
+            }
+        }
+        self.right.offset = self.right.offset.clamp(0, max);
+    }
+
+    /// Row i at this distance below the top edge.
+    fn go_to_row(&mut self, i: usize, below: i32) {
+        self.follow_end = false;
+        self.anchor = self.timeline.as_ref().and_then(|tl| tl.rows.get(i)).map(|r| (r.seq(), -below));
+        self.anchor_index = i;
+    }
+
+    /// Measures the rows in the visible part (all rows of a short timeline). What is measured moves the others, so
+    /// until nothing changes.
+    fn measure_rows(&mut self, p: &Canvas, text_w: i32) {
+        let n = self.row_heights.len();
+        // the first drawing of a session measures only what it shows
+        let loading = self.timeline.as_ref().is_some_and(|tl| tl.loading);
+        let all = (n <= MEASURE_ALL && !loading) || self.snapshot_scroll.is_some();
+        for _ in 0..100 {
+            self.place();
+            let view = self.right_metrics().viewport.max(1);
+            let (top, bottom) = (self.right.offset, self.right.offset + view);
+            let mut y = 0;
+            let mut changed = false;
+            for i in 0..n {
+                let h = self.row_heights[i];
+                if !self.row_exact[i] && (all || y + h >= top) {
+                    let new = self.row_height(p, i, text_w);
+                    self.row_exact[i] = true;
+                    self.row_heights[i] = new;
+                    changed |= new != h;
+                }
+                y += h;
+                if y > bottom && !all {
+                    break;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.place();
+    }
+
+    /// A row height without drawing: from the length of the text.
+    fn estimated_height(&self, i: usize) -> i32 {
+        if self.row_runs.get(i).is_some_and(|r| r.count == 0) {
+            return 0;
+        }
+        let row = &self.timeline.as_ref().unwrap().rows[i];
+        let (letter, line) = self.row_letter;
+        let width = (self.row_heights_key.0 - if row.agent.is_some() { self.dp(28.0) } else { 0 }).max(40);
+        let text = &row.step.text;
+        let lines = 1 + row.breaks() + (text.len() as f32 * letter) as i32 / width;
+        lines * line.max(1).max(if lines == 1 { self.dp(20.0) } else { 0 }) + self.row_extra(i, width, None)
+    }
+
+    /// What a row has besides its text: the gap, the heading of an agent and a thumbnail.
+    fn row_extra(&self, i: usize, width: i32, p: Option<&Canvas>) -> i32 {
+        let tl = self.timeline.as_ref().unwrap();
+        let row = &tl.rows[i];
+        let agent_header = row.agent.is_some() && (i == 0 || tl.rows[i - 1].agent != row.agent);
+        let thumb_extra = row.step.image.as_ref().map(|o| self.thumb_height(o, width) + self.dp(8.0)).unwrap_or(0);
+        let state = if let StepKind::Note(number) = row.step.kind { self.note_lines(number, width, p).2 } else { 0 };
+        self.dp(10.0) + if agent_header { self.dp(26.0) } else { 0 } + thumb_extra + state
     }
 
     /// Up and Down while searching: the previous or next found session, scrolled into view.
@@ -1087,26 +1914,64 @@ impl App {
         self.accounts.iter().position(|u| same_account(u, own)).unwrap_or(account)
     }
 
-    /// Matching rows of the selected timeline (recomputed when the timeline or the query changed). A new query or
-    /// session jumps to its first match (the last one after Shift+F3).
+    /// Matching rows of the selected timeline: the newest first, a slice of time with every drawing, so a long timeline does
+    /// not hold the typing; new and older rows are added as they come. A new query or session jumps to its first match (the
+    /// last one after Shift+F3).
     fn update_search_rows(&mut self) {
         if !self.search.active() {
             return;
         }
         self.update_runs();
+        let begin = std::time::Instant::now();
         let Some(tl) = self.timeline.as_ref() else { return };
-        let key = (tl.path.clone(), tl.version, tl.rows.len(), self.search.version);
-        if self.search.rows_key.as_ref() == Some(&key) {
-            return;
+        let n = tl.rows.len();
+        let key = (tl.path.clone(), self.search.version);
+        if self.search.rows_key.as_ref() != Some(&key) || self.searched.end > n {
+            let old = self.search.rows_key.replace(key);
+            let key = self.search.rows_key.as_ref();
+            if old.as_ref().map(|k| &k.0) != key.map(|k| &k.0) {
+                (self.search.current, self.search_seq) = (None, None);
+            }
+            self.search_first = old.as_ref() != key && self.search.current.is_none();
+            self.search_since = begin;
+            self.searched = n..n;
+            self.row_matches.clear();
         }
-        let fresh = self.search.rows_key.as_ref().is_none_or(|k| k.0 != key.0 || k.3 != key.3);
+        if self.searched.is_empty() {
+            self.searched = n..n;
+        }
+        let matches = |i: usize| search::fold(&tl.rows[i].step.text).contains(&self.search.query);
+        self.row_matches.extend((self.searched.end..n).filter(|&i| matches(i)));
+        self.searched.end = n;
+        let mut older = Vec::new();
+        while self.searched.start > 0 && (self.hwnd == 0 || begin.elapsed().as_millis() < SEARCH_SLICE_MS) {
+            let from = self.searched.start.saturating_sub(64);
+            older.extend((from..self.searched.start).rev().filter(|&i| matches(i)));
+            self.searched.start = from;
+        }
+        self.row_matches.splice(0..0, older.into_iter().rev());
         // rows drawn as part of another one do not count
-        self.search.rows_in(tl.rows.iter().zip(&self.row_runs).map(|(r, run)| if run.count > 0 { r.step.text.as_str() } else { "" }));
-        self.search.rows_key = Some(key);
-        if fresh && self.search.current.is_none() {
-            self.search_jump = self.search.step(!self.search_backward);
+        let rows = self.row_matches.iter().copied().filter(|&i| self.row_runs.get(i).is_none_or(|r| r.count > 0)).collect();
+        self.search.set_rows(rows);
+        if self.search.current.is_none() {
+            // the rows were put in another order: the current one is found again by its number
+            self.search.current = self.search_seq.and_then(|seq| self.search.rows.iter().position(|&i| tl.rows[i].seq() == seq));
         }
-        self.search_backward = false;
+        if self.search_first && !self.search.rows.is_empty() {
+            self.search_first = false;
+            self.search_jump = self.search.step(!self.search_backward);
+        } else if self.hwnd != 0 && begin.duration_since(self.search_since).as_millis() > SEARCH_JUMP_MS {
+            // a match in a step read later must not take away what is being read by now; F3 goes there
+            self.search_first = false;
+        }
+        if !self.search_first {
+            self.search_backward = false;
+        }
+    }
+
+    /// The search has not seen all loaded steps yet: draw again soon.
+    fn search_goes_on(&self) -> bool {
+        self.search.active() && self.searched.start > 0 && self.timeline.is_some()
     }
 
     /// F3 and Shift+F3: the next or previous matching step; without one in this session the next matching session.
@@ -1208,7 +2073,7 @@ impl App {
     /// A typed character (WM_CHAR, UTF-16 with surrogate pairs); control characters are ignored. Typing opens the field
     /// by itself (a space does not: it presses a button of the list when one has the focus).
     fn search_char(&mut self, unit: u16) -> bool {
-        if unit == 0x20 && (self.list_focus.is_some() || !self.search.open) {
+        if unit == 0x20 && !self.note_on && (self.list_focus.is_some() || !self.search.open) {
             return false;
         }
         let units = match (self.high_surrogate.take(), unit) {
@@ -1222,6 +2087,9 @@ impl App {
         let s: String = char::decode_utf16(units).filter_map(Result::ok).filter(|c| !c.is_control()).collect();
         if s.is_empty() {
             return false;
+        }
+        if self.note_on {
+            return self.note.insert(&s);
         }
         if !self.search.open {
             self.search_open();
@@ -1246,11 +2114,13 @@ impl App {
             .iter()
             .map(|u| {
                 let st = if self.demo.is_none() { self.data_dir.as_deref().map(|d| setup::status(&u.dir, d)) } else { None };
+                let messages = self.demo.is_none() && setup::messages::has_ours(&u.dir);
                 tray_menu::MenuAccount {
                     name: u.name.clone(),
                     dir: u.dir.clone(),
                     on: st.as_ref().is_some_and(setup::SetupStatus::has_ours),
                     partial: matches!(st, Some(setup::SetupStatus::Partial(_))),
+                    messages,
                 }
             })
             .collect()
@@ -1283,7 +2153,9 @@ impl App {
         }
         // the monthly sum needs every transcript of the month, so it is counted only where it is shown
         let dirs: Vec<(PathBuf, bool)> = self.accounts.iter().map(|u| (u.dir.clone(), u.is_api() || self.account_cost_line(u))).collect();
-        self.costs.get_or_insert_with(|| CostWorker::start(self.hwnd, WM_COSTS)).set_accounts(&dirs);
+        // the made-up data of the demo is counted anew each time
+        let saved = self.data_dir.as_ref().filter(|d| self.demo.is_none() && d.is_dir()).map(|d| d.join("sums.bin"));
+        self.costs.get_or_insert_with(|| CostWorker::start(self.hwnd, WM_COSTS, saved)).set_accounts(&dirs);
     }
 
     /// Takes a new report from the cost worker; true when there was one.
@@ -1395,6 +2267,7 @@ impl App {
         self.scale = scale;
         self.fonts = Fonts::new(scale);
         self.row_heights.clear();
+        self.row_exact.clear();
         // scrollbar sizes are in physical px: computed again at the next drawing
         self.left.metrics = None;
         self.right.metrics = None;
@@ -1484,26 +2357,27 @@ impl App {
             self.selected = self.default_session(t);
         }
         if let Some(v) = self.selected.clone() {
-            let new = self.timeline.as_ref().is_none_or(|p| p.path != v);
-            if new {
-                self.timeline = Some(Timeline::new(&v));
-                self.row_heights.clear();
-            }
-            let scanner = &self.scanner;
-            let agents = match self.sessions.iter().find(|r| r.path == v) {
-                Some(r) => r.agents.clone(),
-                // no longer in the list (older than 3 days): its folders are walked only when something may be new there
-                None if new || scanner.any_change(&v) => agent_transcripts(&v),
-                None => Vec::new(),
-            };
-            if let Some(p) = self.timeline.as_mut() {
-                p.refresh_changed(&agents, &|f| scanner.may_have_changed(f));
-                // the step got a result from the transcript: another thumbnail source, recompute the row height
-                for o in std::mem::take(&mut p.images_changed) {
-                    self.changed_images.insert(image_id(&o));
+            if self.timeline.as_ref().is_none_or(|p| p.path != v) {
+                self.open_selected();
+            } else if let Some(visit) = &self.visit {
+                // the thread reads only what may have changed
+                let all = self.scanner.any_change(&v);
+                let changed = self.scanner.changed_in(&v);
+                if all || !changed.is_empty() {
+                    // a session that is no longer in the list: its folders are walked when something may be new there
+                    let agents = self.scanner.agent_times(&v).or_else(|| (!all).then(Vec::new));
+                    visit.ask(Ask { agents, changed: (!all).then_some(changed) });
+                    if self.hwnd == 0 {
+                        self.timeline.as_mut().unwrap().loading = true;
+                        self.settle();
+                    }
                 }
             }
+            self.take_steps();
+            self.look_up_notes(false);
+            self.demo_notes(t);
         }
+        self.deliver_notes();
         let new_sig = self.compute_signature(t);
         if new_sig != self.signature {
             self.signature = new_sig;
@@ -1519,9 +2393,8 @@ impl App {
 
     fn select(&mut self, path: PathBuf) {
         if self.selected.as_ref() != Some(&path) {
+            self.leave();
             self.selected = Some(path);
-            self.timeline = None;
-            self.row_heights.clear();
             self.right.offset = 0;
             self.right.metrics = None;
             self.right.wheel.reset();
@@ -1534,7 +2407,8 @@ impl App {
     /// A session that begins to wait (hooks): a "waiting" balloon, and the tray tip counts the waiting sessions.
     fn notifications(&mut self, t: i64) {
         let u = self.watcher.step_with(&self.sessions, &self.accounts, t, self.config.notifications);
-        if let Some(v) = u.select {
+        // while the user writes to a session, a new one does not take its place
+        if let Some(v) = u.select.filter(|_| !self.note_on && self.note.text.is_empty()) {
             self.select(v);
         }
         for s in u.messages {
@@ -1634,8 +2508,6 @@ impl App {
     fn tray_hicon(&self) -> HICON {
         if self.usage_hicon != 0 {
             self.usage_hicon
-        } else if self.logo.1 != 0 {
-            self.logo.1
         } else {
             self.icon
         }
@@ -1650,14 +2522,6 @@ impl App {
         let key = want.as_ref().map(|(n, c, s, _)| (n.clone(), *c, *s, look, light));
         let mut flags = 0;
         let mut old = 0;
-        let mut old_logo = 0;
-        if (self.logo.0 == Look::Bold) != (look == Look::Bold) {
-            // the sign in the colours of the look; the one of the other two is the icon of the window
-            old_logo = self.logo.1;
-            self.logo.1 = if look == Look::Bold { draw::icon_from_ico(draw::ICON_BOLD_BYTES, size) } else { 0 };
-            flags |= NIF_ICON;
-        }
-        self.logo.0 = look;
         if key != self.usage_icon {
             old = self.usage_hicon;
             self.usage_hicon = match &want {
@@ -1679,10 +2543,8 @@ impl App {
             self.set_tray(flags);
         }
         // the taskbar has the new icon now; the old handle is not used anywhere any more
-        for h in [old, old_logo] {
-            if h != 0 {
-                unsafe { DestroyIcon(h) };
-            }
+        if old != 0 {
+            unsafe { DestroyIcon(old) };
         }
     }
 
@@ -1903,8 +2765,9 @@ impl App {
             sess.path.hash(&mut h);
             sess.title.hash(&mut h);
             // as they are drawn: a running session writes all the time, but its row only shows the minutes
-            let ended = (!sess.is_running(t)).then_some(sess.end);
-            (ended, sess.duration(t) / 60, sess.agents.len()).hash(&mut h);
+            let running = self.runs(sess, t);
+            let lasts = if running { t - sess.start } else { sess.duration(t) };
+            ((!running).then_some(sess.end), lasts / 60, sess.agents.len()).hash(&mut h);
             self.session_wait(sess, t).map(|(w, since_ms)| (w, since_ms, (t - since_ms / 1000) / 60)).hash(&mut h);
         }
         // the activity of the shown accounts is only their order
@@ -1912,8 +2775,10 @@ impl App {
         active.hash(&mut h);
         inactive.iter().for_each(|&i| (i, self.last_activity.get(i)).hash(&mut h));
         self.selected.hash(&mut h);
-        self.timeline.as_ref().map(|p| (p.version, p.rows.len())).hash(&mut h);
+        self.timeline.as_ref().map(|p| (p.version, p.rows.len(), p.loading)).hash(&mut h);
         self.costs_version.hash(&mut h);
+        self.notes.iter().for_each(|n| (n.ms, notes::shown_state(n, notes::now_ms()), n.way, &n.trouble).hash(&mut h));
+        (self.note_life, self.note_takes, self.note_agents).hash(&mut h);
         h.finish()
     }
 
@@ -2234,7 +3099,8 @@ impl App {
             let mark_w = self.dp(if self.theme.look == Look::Calm { 3.0 } else { 4.0 });
             p.round_rect(rect(o.x, o.y + self.dp(12.0), mark_w, self.dp(24.0)), self.dp(1.5) as f32, th.mark);
         }
-        let running = sess.is_running(t);
+        let running = self.runs(sess, t);
+        let lasts = if running { t - sess.start } else { sess.duration(t) };
         let wait = self.session_wait(sess, t);
         let state = row_state(running, wait.map(|w| w.0));
         self.state_dot(p, &th, state, pad + self.dp(8.5), y + self.dp(16.0));
@@ -2249,10 +3115,10 @@ impl App {
         let mut info = if let Some(text) = &waits {
             text.clone()
         } else if running {
-            i18n::trf(Key::RunningSince, &[&when(local_time(sess.start), today, yesterday), &duration(sess.duration(t))])
+            i18n::trf(Key::RunningSince, &[&when(local_time(sess.start), today, yesterday), &duration(lasts)])
         } else {
             let k = local_time(sess.end);
-            i18n::trf(Key::TimeRange, &[&when(local_time(sess.start), today, yesterday), &format!("{}:{:02}", k.h, k.m), &duration(sess.duration(t))])
+            i18n::trf(Key::TimeRange, &[&when(local_time(sess.start), today, yesterday), &format!("{}:{:02}", k.h, k.m), &duration(lasts)])
         };
         if !sess.agents.is_empty() {
             info += &format!(" · {}", agent_count(sess.agents.len()));
@@ -2379,6 +3245,22 @@ impl App {
         o.w
     }
 
+    /// One button under a message: the first thing one wants filled, the others with an outline, the keyboard focus as a
+    /// stronger one.
+    fn note_button(&self, p: &Canvas, th: &Theme, b: (i64, NoteButton), o: Rect) {
+        let (text, key) = b.1.texts();
+        let radius = self.dp(5.0) as f32;
+        if b.1 == NoteButton::Now {
+            p.round_rect(o, radius, th.field);
+        }
+        let focus = self.note_focus == Some(b);
+        p.round_rect_outline(o, radius, if focus { (2.0 * self.scale).max(1.0) } else { self.scale.max(1.0) }, if focus { th.outline } else { th.line });
+        let inside = rect(o.x + self.dp(10.0), o.y, o.w - self.dp(20.0) + 2, o.h);
+        let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        p.text(&self.fonts.small_bold, th.text, text, inside, DT_LEFT | flags);
+        p.text(&self.fonts.small, th.muted, key, inside, DT_RIGHT | flags);
+    }
+
     /// Presses a list button; the window then grows with an opened list, or goes back.
     fn press_list(&mut self, b: &ListButton) {
         let opens = match b {
@@ -2485,10 +3367,15 @@ impl App {
             p.text(&self.fonts.small, c, &status, rect(right - sw, o.y, sw, o.h), DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
         let tw = (right - sw - self.dp(8.0) - tx).max(0);
+        self.draw_edit(p, &th, &self.search.edit, true, i18n::tr(Key::SearchPlaceholder), rect(tx, o.y, tw, o.h));
+    }
+
+    /// The text of a field with its caret, or `hint` while it is empty.
+    fn draw_edit(&self, p: &Canvas, th: &Theme, e: &search::LineEdit, caret: bool, hint: &str, o: Rect) {
+        let (tx, tw) = (o.x, o.w);
         let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        let e = &self.search.edit;
         if e.text.is_empty() {
-            p.text(&self.fonts.text, th.faint, i18n::tr(Key::SearchPlaceholder), rect(tx, o.y, tw, o.h), DT_LEFT | flags | DT_END_ELLIPSIS);
+            p.text(&self.fonts.text, th.faint, hint, o, DT_LEFT | flags | DT_END_ELLIPSIS);
         }
         // a text longer than the field shows its end (where one types)
         let full = p.text_width(&self.fonts.text, &e.text);
@@ -2497,13 +3384,13 @@ impl App {
         }
         let before = p.text_width(&self.fonts.text, &e.text.chars().take(e.caret).collect::<String>());
         let cx = if full > tw {
-            p.text(&self.fonts.text, th.text, &e.text, rect(tx, o.y, tw, o.h), DT_RIGHT | flags);
+            p.text(&self.fonts.text, th.text, &e.text, o, DT_RIGHT | flags);
             tx + tw - (full - before)
         } else {
-            p.text(&self.fonts.text, th.text, &e.text, rect(tx, o.y, tw, o.h), DT_LEFT | flags);
+            p.text(&self.fonts.text, th.text, &e.text, o, DT_LEFT | flags);
             tx + before
         };
-        if cx >= tx {
+        if caret && cx >= tx {
             p.fill(rect(cx, o.y + self.dp(8.0), self.dp(1.0).max(1), o.h - self.dp(16.0)), th.text);
         }
     }
@@ -2539,25 +3426,22 @@ impl App {
         if self.row_runs.get(i).is_some_and(|r| r.count == 0) {
             return 0;
         }
-        let tl = self.timeline.as_ref().unwrap();
-        let row = &tl.rows[i];
-        let agent_header = row.agent.is_some() && (i == 0 || tl.rows[i - 1].agent != row.agent);
-        let indent = if row.agent.is_some() { self.dp(28.0) } else { 0 };
+        let row = &self.timeline.as_ref().unwrap().rows[i];
+        let width = (text_w - if row.agent.is_some() { self.dp(28.0) } else { 0 }).max(40);
         let font = self.step_font(row.step.kind);
-        let mut rc = RECT { left: 0, top: 0, right: (text_w - indent).max(40), bottom: 0 };
+        let mut rc = RECT { left: 0, top: 0, right: width, bottom: 0 };
         let t: Vec<u16> = self.row_text(i).encode_utf16().collect();
         let text_h = unsafe {
             SelectObject(p.dc, font.0);
             DrawTextW(p.dc, t.as_ptr(), t.len() as i32, &mut rc, DT_WORDBREAK | DT_EDITCONTROL | DT_EXPANDTABS | DT_NOPREFIX | DT_CALCRECT);
             rc.bottom - rc.top
         };
-        let thumb_extra = row.step.image.as_ref().map(|o| self.thumb_height(o, (text_w - indent).max(40)) + self.dp(8.0)).unwrap_or(0);
-        text_h.max(self.dp(20.0)) + self.dp(10.0) + if agent_header { self.dp(26.0) } else { 0 } + thumb_extra
+        text_h.max(self.dp(20.0)) + self.row_extra(i, width, Some(p))
     }
 
     fn step_font(&self, t: StepKind) -> &Font {
         match t {
-            StepKind::Prompt => &self.fonts.bold,
+            StepKind::Prompt | StepKind::Note(_) => &self.fonts.bold,
             _ => &self.fonts.text,
         }
     }
@@ -3008,98 +3892,71 @@ impl App {
             );
             return;
         };
-        // row heights: recomputed on a change of width, scale or reordering, otherwise only the new rows
+        // row heights: measured in the visible part, estimated elsewhere; everything again on a change of width or scale
         let key = (text_w, (self.scale * 100.0) as u32);
-        let reordered = self.timeline.as_ref().map(|p| p.reordered).unwrap_or(false);
-        if self.row_heights_key != key || reordered {
+        if self.row_heights_key != key || self.row_letter.1 == 0 || self.row_exact.len() != self.row_heights.len() {
             self.row_heights.clear();
             self.row_heights_key = key;
-            if let Some(tl) = self.timeline.as_mut() {
-                tl.reordered = false;
-            }
+            const SAMPLE: &str = "The quick brown fox jumps over the lazy dog, 0123456789 times.";
+            let width = p.text_width(&self.fonts.text, SAMPLE) as f32 / SAMPLE.len() as f32;
+            let mut rc = RECT { left: 0, top: 0, right: 1000, bottom: 0 };
+            let line = unsafe { DrawTextW(p.dc, ['X' as u16].as_ptr(), 1, &mut rc, DT_CALCRECT) };
+            self.row_letter = (width, line.max(1));
+            self.row_exact.clear();
         }
-        let n = self.timeline.as_ref().map(|p| p.rows.len()).unwrap_or(0);
-        if self.row_heights.len() > n {
-            self.row_heights.clear();
-        }
-        // a row that joined the one above has no height, the one that counts it another text
-        self.update_runs();
-        for i in std::mem::take(&mut self.row_runs_changed) {
-            if i < self.row_heights.len() {
-                self.row_heights[i] = self.row_height(p, i, text_w);
-            }
-        }
-        for i in self.row_heights.len()..n {
-            let v = self.row_height(p, i, text_w);
-            self.row_heights.push(v);
-        }
-        // thumbnails read later change a row height; a row entirely above the visible part also shifts the scroll offset so the content does not jump
+        self.align_rows();
+        let n = self.row_heights.len();
+        // thumbnails read later change a row height (a row not measured yet gets it anyway)
         if !self.changed_images.is_empty() {
             let changed = std::mem::take(&mut self.changed_images);
-            let mut above = 0;
-            for i in 0..n {
-                let old_h = self.row_heights[i];
-                let has_image = self.timeline.as_ref().is_some_and(|tl| tl.rows[i].step.image.as_ref().is_some_and(|o| changed.contains(&image_id(o))));
-                if has_image {
-                    let new_h = self.row_height(p, i, text_w);
-                    if new_h != old_h {
-                        if !self.follow_end && above + old_h <= self.right.offset {
-                            self.right.offset += new_h - old_h;
-                        }
-                        self.row_heights[i] = new_h;
+            if let Some(tl) = self.timeline.as_ref() {
+                for i in 0..n {
+                    if self.row_exact[i] && tl.rows[i].step.image.as_ref().is_some_and(|o| changed.contains(&image_id(o))) {
+                        self.row_exact[i] = false;
                     }
                 }
-                above += self.row_heights[i];
             }
         }
-        // scrolled up: the same row stays at the same place even when the heights above it changed
-        if self.follow_end {
-            self.anchor = None;
-        } else if let Some((id, indent)) = self.anchor {
-            if let Some(i) = self.timeline.as_ref().and_then(|tl| tl.rows.iter().position(|r| r.seq() == id)) {
-                self.right.offset = self.row_heights[..i].iter().sum::<i32>() + indent;
-            }
-        }
+        self.measure_rows(p, text_w);
         if let Some(t) = self.target_row.clone() {
             if let Some(i) =
                 self.timeline.as_ref().and_then(|tl| (0..tl.rows.len()).rev().find(|&i| self.row_heights[i] > 0 && tl.rows[i].step.text.contains(&t)))
             {
                 self.target_row = None;
-                self.follow_end = false;
-                self.right.offset = (self.row_heights[..i].iter().sum::<i32>() - self.dp(16.0)).max(0);
+                self.go_to_row(i, self.dp(16.0));
+                self.measure_rows(p, text_w);
             }
         }
         self.update_search_rows();
+        // F3 or a new query: the matching step a third of the way down
+        if let Some(i) = self.search_jump.take().filter(|&i| i < n) {
+            self.go_to_row(i, self.right_metrics().viewport / 3);
+            self.search_seq = self.anchor.map(|a| a.0);
+            self.measure_rows(p, text_w);
+        }
         let m = self.right_metrics();
         let (view_h, max) = (m.viewport, m.max());
         self.right.metrics = Some(m);
-        // F3 or a new query: the matching step a third of the way down
-        if let Some(i) = self.search_jump.take().filter(|&i| i < n) {
-            self.follow_end = false;
-            self.right.offset = (self.row_heights[..i].iter().sum::<i32>() - view_h / 3).max(0);
-        }
-        let marks: Vec<usize> = if self.search.active() { self.search.rows.clone() } else { Vec::new() };
-        let current_mark = self.search.current.and_then(|c| marks.get(c).copied());
         if let Some(pct) = self.snapshot_scroll {
             self.follow_end = false;
             self.right.offset = max * pct / 100;
         }
-        // auto-follow: at the end of the timeline (off while the thumb is dragged or the user scrolled up)
-        if self.follow_end {
-            self.right.offset = max;
-        }
-        self.right.offset = self.right.offset.clamp(0, max);
         self.save_anchor();
 
+        let loading = self.timeline.as_ref().is_some_and(|tl| tl.loading);
         if n == 0 {
-            p.text(&self.fonts.text, th.muted, i18n::tr(Key::NoSteps), rect(x0, head_h + self.dp(24.0), w, self.dp(24.0)), DT_LEFT | DT_SINGLELINE);
+            let text = i18n::tr(if loading { Key::StepsFirst } else { Key::NoSteps });
+            p.text(&self.fonts.text, th.muted, text, rect(x0, head_h + self.dp(24.0), w, self.dp(24.0)), DT_LEFT | DT_SINGLELINE);
         }
+        let marks: Vec<usize> = if self.search.active() { self.search.rows.clone() } else { Vec::new() };
+        let current_mark = self.search.current.and_then(|c| marks.get(c).copied());
         let mut y = head_h + self.dp(8.0) - self.right.offset;
         let frame = self.thumb_frame();
         // thumbnails: visible ones first, then nearby ones (a screen above and below); the others are not decoded
         let mut requests: Vec<Request> = Vec::new();
         let mut nearby: Vec<Request> = Vec::new();
         self.hits_thumbs.clear();
+        self.hits_notes.clear();
         if let Some(tl) = self.timeline.as_ref() {
             for (i, row) in tl.rows.iter().enumerate() {
                 let vh = self.row_heights[i];
@@ -3143,7 +4000,7 @@ impl App {
                         p.text(
                             &self.fonts.small_bold,
                             th.accent,
-                            &i18n::trf(Key::AgentHeader, &[a]),
+                            &i18n::trf(Key::AgentHeader, &[&**a]),
                             rect(line_x + self.dp(20.0), ry + self.dp(5.0), w, self.dp(18.0)),
                             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                         );
@@ -3153,7 +4010,7 @@ impl App {
                 }
                 let k = &row.step;
                 let (icon_color, text_color) = match k.kind {
-                    StepKind::Prompt => (th.accent, th.text),
+                    StepKind::Prompt | StepKind::Note(_) => (th.accent, th.text),
                     StepKind::Text => (th.text, th.text),
                     StepKind::Thinking => (th.faint, th.faint),
                     StepKind::Tool => (th.accent, th.muted),
@@ -3184,6 +4041,24 @@ impl App {
                     rect(tx + indent, ry + self.dp(1.0), (text_w - indent).max(40), vh),
                     DT_WORDBREAK | DT_EDITCONTROL | DT_EXPANDTABS,
                 );
+                if let StepKind::Note(number) = k.kind {
+                    let (lines, failed, h) = self.note_lines(number, text_w, Some(p));
+                    let mut ly = y + vh - self.dp(10.0) - h + self.dp(2.0);
+                    for line in lines {
+                        let r = rect(tx, ly, text_w, self.dp(18.0));
+                        p.text(&self.fonts.small, if failed { th.error } else { th.muted }, &line, r, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        ly += self.dp(18.0);
+                    }
+                    for (b, r) in self.note_places(number, text_w, Some(p)) {
+                        let o = rect(tx + r.x, ly + self.dp(4.0) + r.y, r.w, r.h);
+                        self.note_button(p, &th, (number, b), o);
+                        // a click only on the part between the header and the line
+                        let (top, bottom) = (o.y.max(head_h), (o.y + o.h).min(self.height - self.note_h()));
+                        if bottom > top {
+                            self.hits_notes.push((rect(o.x, top, o.w, bottom - top), number, b));
+                        }
+                    }
+                }
                 if let Some(o) = &k.image {
                     // thumbnail under the step text (a read of an image)
                     let max_w = (text_w - indent).max(40);
@@ -3227,6 +4102,7 @@ impl App {
                 d.want(requests);
             }
         }
+        self.draw_note(p);
         // scrollbar (after the content, under the header)
         self.draw_scrollbar(p, &self.right, self.width);
         // header on top
@@ -3250,14 +4126,15 @@ impl App {
         p.text(&self.fonts.title, th.text, &title, rect(x0, self.dp(16.0), w, self.dp(30.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         if let Some(sess) = found {
             let name = self.section_name(sess.account, t).to_string();
-            let running = sess.is_running(t);
+            let running = self.runs(&sess, t);
+            let lasts = if running { t - sess.start } else { sess.duration(t) };
             let wait = self.session_wait(&sess, t);
             let state = row_state(running, wait.map(|w| w.0));
             let wait_color = if state == RowState::Reply { th.reply } else { th.warn };
             self.state_dot(p, &th, state, x0 + self.dp(4.5), self.dp(60.0));
             let k = local_time(sess.end);
             let state = if running { i18n::tr(Key::Running).to_string() } else { i18n::trf(Key::DoneAt, &[&format!("{}:{:02}", k.h, k.m)]) };
-            let rest = format!("{} · {}", i18n::trf(Key::SinceAt, &[&when(local_time(sess.start), today, yesterday)]), duration(sess.duration(t)));
+            let rest = format!("{} · {}", i18n::trf(Key::SinceAt, &[&when(local_time(sess.start), today, yesterday)]), duration(lasts));
             let mut info = format!("{name} · {state} · {rest}");
             let right = x0 + w;
             let mut info_x = x0 + self.dp(16.0);
@@ -3288,6 +4165,12 @@ impl App {
             }
             if !self.follow_end {
                 info += &format!(" · {}", i18n::tr(Key::ScrollPaused));
+                // up there it matters whether the first row is the beginning
+                match self.timeline.as_ref() {
+                    Some(tl) if tl.loading => info += &format!(" · {}", i18n::tr(Key::StepsLoading)),
+                    Some(tl) if tl.cut => info += &format!(" · {}", i18n::tr(Key::StepsCut)),
+                    _ => {}
+                }
             }
             p.text(
                 &self.fonts.small,
@@ -3326,15 +4209,18 @@ impl App {
         let mut covering = None;
         for (i, &v) in self.row_heights.iter().enumerate().take(tl.rows.len()) {
             if above >= self.right.offset {
-                self.anchor = Some((tl.rows[i].seq(), self.right.offset - above));
-                return;
+                covering = Some(i).zip(Some(self.right.offset - above));
+                break;
             }
             if above + v > self.right.offset && covering.is_none() {
-                covering = Some((tl.rows[i].seq(), self.right.offset - above));
+                covering = Some((i, self.right.offset - above));
             }
             above += v;
         }
-        self.anchor = covering;
+        if let Some((i, indent)) = covering {
+            self.anchor = Some((tl.rows[i].seq(), indent));
+            self.anchor_index = i;
+        }
     }
 
     /// Mouse wheel or touchpad over a panel: deltas below one notch add up, nothing is lost.
@@ -3352,7 +4238,7 @@ impl App {
     fn right_metrics(&self) -> Metrics {
         let head_h = self.right_head_h();
         let total: i32 = self.row_heights.iter().sum();
-        let view_h = self.height - head_h - self.dp(8.0);
+        let view_h = self.height - self.note_h() - head_h - self.dp(8.0);
         Metrics { content: total + self.dp(16.0), viewport: view_h, track_y: head_h + self.dp(4.0), track_h: view_h, min_thumb: self.dp(MIN_THUMB) }
     }
 
@@ -3374,6 +4260,7 @@ impl App {
                 self.left.scroll_by(by);
             }
             Panel::Right => {
+                self.search_first = false;
                 self.right.metrics = Some(self.right_metrics());
                 self.right.scroll_by(by);
                 self.follow_end = false;
@@ -3559,6 +4446,8 @@ impl App {
                 self.save_anchor();
             }
         }
+        // steps that waited for the end of the drag
+        self.take_steps();
         if self.snapshot_bar.is_none() {
             let over = self.scrollbar_hit(x, y).map(|(p, _)| p);
             for p in [Panel::Left, Panel::Right] {
@@ -3569,6 +4458,17 @@ impl App {
     }
 
     fn click(&mut self, x: i32, y: i32) -> bool {
+        self.note_focus = None;
+        if let Some((_, number, b)) = self.hits_notes.iter().find(|(r, ..)| r.contains(x, y)).copied() {
+            self.press_note(number, b);
+            return true;
+        }
+        let note = self.note_rect().contains(x, y);
+        if note || self.note_on {
+            self.note_on = note;
+            self.list_focus = None;
+            return true;
+        }
         if x >= self.left_width() {
             // thumbnail: the image in full size in the default Windows image viewer
             if let Some(o) = self.hits_thumbs.iter().find(|(r, _)| r.contains(x, y)).map(|(_, o)| o.clone()) {
@@ -3579,7 +4479,7 @@ impl App {
         match self.hits_left.iter().find(|(o, _)| o.contains(x, y)).map(|(_, k)| k.clone()) {
             Some(Hit::Session(c)) => {
                 self.select(c);
-                self.tick();
+                self.open_selected();
                 return true;
             }
             Some(Hit::List(b)) => {
@@ -3795,7 +4695,9 @@ fn budget_share(month: Option<f64>, budget: Option<f64>) -> Option<f64> {
 /// Opens a link in the default browser (a user action; the app itself makes no network call).
 fn open_link(url: &str) {
     let (op, target) = (ws("open"), ws(url));
-    unsafe { ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    if crate::ffi::may_show(url) {
+        unsafe { ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    }
 }
 
 /// Level of the monthly budget share of an API account: its own scale, orange from 75 % and red from 90 % of the budget
@@ -3879,6 +4781,9 @@ fn paint_into(h: HWND, dc: HDC) {
             unsafe { BitBlt(dc, 0, 0, a.width, a.height, p.dc, 0, 0, SRCCOPY) };
             a.canvas = Some(p);
         }
+        if a.search_goes_on() {
+            unsafe { PostMessageW(h, WM_STEPS, 1, 0) };
+        }
     });
 }
 
@@ -3893,7 +4798,7 @@ unsafe fn show_menu(h: HWND, items: &[MenuItem], pt: POINT) -> u32 {
     if MENU.with(|m| m.borrow().is_some()) {
         return 0;
     }
-    let Some(menu) = with_app(|a| Menu::new(items, &a.theme)).flatten() else { return 0 };
+    let Some(menu) = with_app(|a| Menu::new(items, &a.theme)).flatten().filter(|_| crate::ffi::may_show("a menu")) else { return 0 };
     let handle = menu.handle();
     MENU.with(|m| *m.borrow_mut() = Some(menu));
     // without the foreground window the menu would not close on a click elsewhere
@@ -4081,12 +4986,17 @@ unsafe fn take_menu_snapshot(h: HWND, path: &Path) -> Result<String, String> {
 
 unsafe fn message_box(h: HWND, text: &str, caption: &str, kind: u32) -> i32 {
     let (t, c) = (ws(text), ws(caption));
+    if !crate::ffi::may_show(text) {
+        return 0;
+    }
     MessageBoxW(h, t.as_ptr(), c.as_ptr(), kind | MB_SETFOREGROUND)
 }
 
 unsafe fn open_path(p: &Path) {
     let (op, target) = (ws("open"), ws(&p.to_string_lossy()));
-    ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+    if crate::ffi::may_show(&p.to_string_lossy()) {
+        ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
 }
 
 unsafe fn run_menu_command(h: HWND, cmd: MenuCmd) {
@@ -4105,6 +5015,7 @@ unsafe fn run_menu_command(h: HWND, cmd: MenuCmd) {
             }
         }
         MenuCmd::Toggle(i) => toggle_account(h, i),
+        MenuCmd::Messages(i) => toggle_messages(h, i),
         MenuCmd::RefreshLimits => {
             with_app(|a| a.start_refresh());
         }
@@ -4162,6 +5073,62 @@ unsafe fn toggle_account(h: HWND, i: usize) {
         return;
     };
     toggle_folder(h, &dir, &name, data);
+}
+
+/// "Messages to working sessions" for one account, from the tray menu or from the button under a waiting message: off asks
+/// for consent and turns them on, on asks and undoes.
+unsafe fn toggle_messages(h: HWND, i: usize) {
+    let Some(Some((dir, name, data))) = with_app(|a| {
+        let u = a.accounts.get(i).filter(|_| a.demo.is_none())?;
+        Some((u.dir.clone(), u.name.clone(), a.data_dir.clone()))
+    }) else {
+        return;
+    };
+    use setup::{messages, SetupError};
+    let settings = dir.join("settings.json").display().to_string();
+    let caption = i18n::tr(Key::MsgTitle);
+    let ask = |text: &str| message_box(h, text, caption, MB_YESNO | MB_ICONQUESTION) == IDYES;
+    // an entry that does not work (its program is gone, an event is missing) is mended, not taken out
+    let on = messages::has_ours(&dir) && messages::takes(&dir, None) != Takes::No;
+    let result: Result<Option<Key>, SetupError> = (|| {
+        let data = data.ok_or(SetupError::NoDataFolder)?;
+        if on {
+            if !ask(&i18n::trf(Key::MsgUndoBody, &[&name, &settings])) {
+                return Ok(None);
+            }
+            return messages::undo(&dir, &data).map(|o| Some(if o == setup::UndoOutcome::NothingToUndo { Key::SetupNothing } else { Key::MsgUndone }));
+        }
+        let cli = setup::cli_path().filter(|p| p.is_file()).ok_or(SetupError::NoCli)?;
+        // only the plan the user saw is written; when the file changed while the question was open, it comes again
+        for _ in 0..3 {
+            let plan = messages::plan(&dir, &cli)?;
+            if plan.already_on {
+                return Ok(Some(Key::SetupNothing));
+            }
+            if !ask(&tray_menu::messages_body(i18n::lang(), &dir, &name, &plan)) {
+                return Ok(None);
+            }
+            match messages::enable_planned(&dir, &cli, &data, now(), &plan) {
+                Err(SetupError::ChangedMeanwhile) => continue,
+                r => return r.map(|_| Some(Key::MsgDone)),
+            }
+        }
+        Err(SetupError::ChangedMeanwhile)
+    })();
+    match result {
+        Ok(None) => {}
+        Ok(Some(key)) => {
+            with_app(|a| {
+                a.pending_balloon_session = None;
+                a.balloon(&i18n::trf(key, &[&name]));
+                a.look_up_notes(true);
+            });
+            redraw(h);
+        }
+        Err(e) => {
+            message_box(h, &i18n::trf(Key::SetupFailed, &[&settings, &e.to_string()]), caption, MB_ICONERROR);
+        }
+    }
 }
 
 /// The theme of the main window (None while it is busy or gone).
@@ -4390,6 +5357,8 @@ pub fn run(v: Options) -> i32 {
         }
         app.tick();
         APP.with(|a| *a.borrow_mut() = Some(app));
+        // a click is answered also when other programs keep every core busy; the thread rests between messages
+        crate::reader::hurry(true);
         SetTimer(hwnd, TIMER_TICK, 1000, null());
         if test_mode {
             SetTimer(hwnd, TIMER_SNAPSHOT, 2500, null());
@@ -4542,6 +5511,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 if with_app(|a| {
                     a.head_button_at(pt.x, pt.y).is_some()
                         || a.hits_thumbs.iter().any(|(r, _)| r.contains(pt.x, pt.y))
+                        || a.hits_notes.iter().any(|(r, ..)| r.contains(pt.x, pt.y))
                         || (a.scrollbar_hit(pt.x, pt.y).is_none() && a.hits_left.iter().any(|(r, k)| matches!(k, Hit::List(_)) && r.contains(pt.x, pt.y)))
                 }) == Some(true)
                 {
@@ -4832,6 +5802,28 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
+        WM_STEPS => {
+            // wp 1: the search of the open session goes on
+            if with_app(|a| a.take_steps()) == Some(true) || wp == 1 {
+                redraw(h);
+            }
+            0
+        }
+        WM_NOTES => {
+            if wp == 1 {
+                // the button under a message of the open session
+                match with_app(|a| (a.demo.is_some(), a.selected.as_ref().and_then(|p| a.session(p)).map(|s| s.account))) {
+                    Some((true, _)) => {
+                        message_box(h, i18n::tr(Key::MenuDemo), i18n::tr(Key::MsgTitle), 0);
+                    }
+                    Some((false, Some(i))) => toggle_messages(h, i),
+                    _ => {}
+                }
+            }
+            with_app(|a| a.look_up_notes(true));
+            redraw(h);
+            0
+        }
         WM_NAMES => {
             if with_app(|a| a.take_names()) == Some(true) {
                 redraw(h);
@@ -4849,7 +5841,10 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // Ctrl+, opens the settings (VK_OEM_COMMA)
             if ctrl && wp == 0xBC {
                 open_settings(h);
-            } else if with_app(|a| a.focused_key(wp, shift) || a.search_key(wp, ctrl, shift) || a.list_key(wp, shift)) == Some(true) {
+            } else if with_app(|a| {
+                a.note_focus_key(wp, shift) || a.focused_key(wp, shift) || a.note_key(wp, ctrl) || a.search_key(wp, ctrl, shift) || a.list_key(wp, shift)
+            }) == Some(true)
+            {
                 redraw(h);
             } else if wp == VK_ESCAPE {
                 // nothing left to close inside: the window goes to the tray, as the X does it (without a tray icon it stays)
@@ -5437,7 +6432,7 @@ mod tests {
         a.draw_timeline(&canvas, now());
         assert_eq!(a.row_heights[i], plain + 203 + 8);
         let total: i32 = a.row_heights.iter().sum();
-        let max = (total - (a.height - a.right_head_h() - a.dp(8.0)) + a.dp(16.0)).max(0);
+        let max = (total - (a.height - a.note_h() - a.right_head_h() - a.dp(8.0)) + a.dp(16.0)).max(0);
         assert_eq!(a.right.offset, max, "at the end, also after a height change");
         // the user scrolled to the middle (like the wheel); a thumbnail above the visible part changes height: the content does not jump
         a.follow_end = false;
@@ -5769,8 +6764,10 @@ mod tests {
         assert_eq!(a.header_at(r.x + r.w / 2, r.y + r.h / 2), Some(1));
         assert_eq!(a.header_at(r.x + r.w / 2, a.height - 2), None);
         assert_eq!(a.keyboard_header().map(|(i, _)| i), Some(1));
-        // a left click on the header does nothing
-        assert!(!a.click(r.x + r.w / 2, r.y + r.h / 2));
+        // a left click on the header does nothing; in its middle stands the link to the help while there are no limits
+        assert!(!a.click(r.x + 1, r.y + 1));
+        let opened = crate::ffi::shown(|| assert!(!a.click(r.x + r.w / 2, r.y + r.h / 2)));
+        assert!(opened.len() == 1 && opened[0].ends_with("docs/limits.md"), "{opened:?}");
         // scrolled so that the first header is partly under the fixed title: the title does not open its menu
         a.height = 200;
         a.left.offset = a.dp(40.0);
@@ -6110,7 +7107,8 @@ mod tests {
         assert_eq!(a.refresh_state(), tray_menu::Refresh::Off);
         assert!(!a.start_refresh(), "nothing set: nothing runs");
         let wait = |a: &mut App| {
-            for _ in 0..200 {
+            // as long as the program itself waits for it: another program can take long to start on a busy computer
+            for _ in 0..=refresh::TIMEOUT.as_millis() / 50 {
                 if a.take_refresh() {
                     return true;
                 }
@@ -6671,22 +7669,22 @@ mod tests {
         let accounts = vec![Account::sample(r"C:\Users\J\.claude-a", "first"), Account::sample(r"C:\Users\J\.claude-b", "second")];
         let (mut a, _) = app_with_sessions(accounts, &sessions, t);
         let canvas = resize(&mut a, 1240.0, 2600.0);
-        a.sessions[31].title = "Uprav \u{161}abl\u{f3}nu fakt\u{fa}ry".into();
-        a.sessions[7].title = "Faktury za december".into();
+        a.sessions[31].title = "Edit the t\u{e9}mplate of the inv\u{f3}ice".into();
+        a.sessions[7].title = "Invoices for December".into();
         // a name given by hand and an old session the list does not show
         let named = a.sessions[20].path.clone();
-        a.names.insert(named.clone(), Opening { others: vec!["Fakt\u{fa}ra pre Novotn\u{e9}ho".into()], ..Default::default() });
+        a.names.insert(named.clone(), Opening { others: vec!["Inv\u{f3}ice for Ren\u{e9}e".into()], ..Default::default() });
         a.older = vec![Session {
             path: PathBuf::from("old.jsonl"),
             account: 0,
-            title: "Star\u{e1} fakt\u{fa}ra".into(),
+            title: "\u{d3}ld inv\u{f3}ice".into(),
             start: t - 6 * 86400,
             end: t - 5 * 86400,
             agents: vec![],
         }];
         assert_eq!(drawn(&mut a, &canvas, t).len(), 10, "five of each account are shown");
         a.left.offset = 120;
-        for u in "FAKTUR".encode_utf16() {
+        for u in "INVOIC".encode_utf16() {
             assert!(a.search_char(u));
         }
         assert_eq!(a.left.offset, 0);
@@ -6698,18 +7696,19 @@ mod tests {
         assert_eq!(drawn(&mut a, &canvas, t), ["s20", "old", "s7", "s31", "s0"]);
         // the words in any order; Down and Up walk through what is found
         a.search_key(0x46, true, false);
-        for u in "fakturu sablon".encode_utf16() {
+        for u in "invoiced templat".encode_utf16() {
             a.search_char(u);
         }
-        assert_eq!(drawn(&mut a, &canvas, t), Vec::<String>::new(), "fakturu is not in the text");
+        assert_eq!(drawn(&mut a, &canvas, t), Vec::<String>::new(), "invoiced is not in the text");
         a.search_key(0x46, true, false);
-        for u in "faktur sablon".encode_utf16() {
+        for u in "invoic templat".encode_utf16() {
             a.search_char(u);
         }
         assert_eq!(drawn(&mut a, &canvas, t), ["s31"]);
         a.search_key(0x46, true, false);
-        a.search_char('f' as u16);
-        a.search_char('a' as u16);
+        for u in "inv".encode_utf16() {
+            a.search_char(u);
+        }
         a.selected = None;
         let first = a.found.names[0].0.path.clone();
         let second = a.found.names[1].0.path.clone();
@@ -7082,5 +8081,335 @@ mod tests {
         MENU.with(|m| *m.borrow_mut() = Some(first));
         assert_eq!(unsafe { show_menu(0, &items, POINT { x: 0, y: 0 }) }, 0);
         assert_eq!(MENU.with(|m| m.borrow_mut().take()).map(|m| m.handle()), Some(handle));
+    }
+
+    /// The line under the steps: a message is kept only on Enter, stands among the steps with its state, belongs to its
+    /// session, and typing elsewhere still searches.
+    #[test]
+    fn a_message_is_written_in_the_line() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-note-{}", std::process::id()));
+        let (mut a, canvas) = app_with_image(&d, 1.0);
+        let root = d.join("messages");
+        a.notes_root = Some(root.clone());
+        a.accounts = vec![Account::sample(&d.to_string_lossy(), "one")];
+        let path = a.selected.clone().unwrap();
+        let other = d.join("other.jsonl");
+        std::fs::write(&other, "").unwrap();
+        for p in [&path, &other] {
+            a.sessions.push(Session { path: p.clone(), account: 0, title: "t".into(), start: 0, end: now(), agents: vec![] });
+        }
+        let typed = |a: &mut App, s: &str| {
+            for u in s.encode_utf16() {
+                a.search_char(u);
+            }
+        };
+        let text = "Try \u{201e}it\u{201c} \"diff\u{e9}rently\" \u{1F600}";
+        a.draw(&canvas);
+        let (n, r) = (a.row_heights.len(), a.note_rect());
+        // nothing happens without a click or Enter, and an empty line sends nothing
+        assert!(a.click(r.x + 50, r.y + 10) && a.note_on && !a.search.open);
+        assert!(a.note_key(VK_RETURN, false) && !root.exists());
+        typed(&mut a, text);
+        a.draw(&canvas);
+        assert!(!a.search.open && !root.exists(), "nothing is kept before Enter");
+        // the text waits at its session while another one is looked at
+        a.select(other.clone());
+        assert!(a.note.text.is_empty() && !a.note_on);
+        assert!(a.note_key(VK_RETURN, false) && a.note_on, "Enter opens the line");
+        typed(&mut a, "x");
+        a.select(path.clone());
+        assert_eq!(a.drafts.len(), 2);
+        a.note = a.drafts.remove(&path).unwrap();
+        a.note_on = true;
+        let mut tl = Timeline::new(&path);
+        tl.refresh(&[]);
+        a.timeline = Some(tl);
+        assert!(a.note_key(VK_RETURN, false) && a.note.text.is_empty() && a.note_on, "the line stays");
+        typed(&mut a, "sec\u{f3}nd");
+        a.note_key(VK_RETURN, false);
+        a.draw(&canvas);
+        let texts: Vec<_> = a.notes.iter().map(|n| (n.text.as_str(), n.state.clone())).collect();
+        assert_eq!(texts, [(text, notes::State::Waiting), ("sec\u{f3}nd", notes::State::Waiting)]);
+        assert_eq!(a.row_heights.len(), n + 2);
+        assert_eq!(a.row_heights[n], a.row_heights[n - 1] + 20 + 32, "a place for the state and a button");
+        assert!(a.follow_end && a.right.offset == a.right_metrics().max());
+        // once more: no message stands there twice
+        a.look_up_notes(true);
+        assert_eq!(a.timeline.as_ref().unwrap().rows.len(), n + 2);
+        assert!(!a.note_state(a.notes[0].ms).0.is_empty());
+        the_buttons_of_messages(&mut a, &canvas, &root, &path);
+        a.note_on = true;
+        // Esc leaves the line, then typing searches again
+        assert!(a.note_key(VK_ESCAPE, false));
+        typed(&mut a, "st");
+        assert!(a.search.open && a.note.text.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Only what works is offered, by mouse and by keyboard, and the line under a message says when it comes.
+    fn the_buttons_of_messages(a: &mut App, canvas: &Canvas, root: &Path, path: &Path) {
+        use NoteButton::{Cancel, Now, TurnOn};
+        let first = a.notes[0].ms;
+        let held = |host: Host, busy: bool| Life::Runs { host, busy, account_hooks: true };
+        // the process behind the session cannot be told in a test: it is put there, and the next look takes it away
+        let cases = [
+            (held(Host::Print, true), Takes::Yes, vec![Now, Cancel], Key::NoteWaiting),
+            (held(Host::Print, false), Takes::Yes, vec![Now, Cancel], Key::NoteWaitingIdle),
+            (held(Host::Print, true), Takes::No, vec![Now, Cancel, TurnOn], Key::NoteNoHook),
+            (held(Host::Print, true), Takes::Off, vec![Now, Cancel], Key::NoteNoHook),
+            (held(Host::Fixed, true), Takes::Yes, vec![Cancel], Key::NoteWaitingFixed),
+            (held(Host::Terminal, true), Takes::Yes, vec![Cancel], Key::NoteWaitingTerminal),
+            (held(Host::Terminal, true), Takes::No, vec![Cancel, TurnOn], Key::NoteNoHookOpen),
+            (held(Host::App, true), Takes::Yes, vec![Cancel], Key::NoteWaitingApp),
+            (held(Host::Other, true), Takes::Yes, vec![Cancel], Key::NoteWaitingOther),
+            (Life::Unknown, Takes::No, vec![Cancel], Key::NoteUnknown),
+            (Life::Gone, Takes::No, vec![], Key::NoteWaking),
+        ];
+        for (life, takes, buttons, text) in cases {
+            (a.note_life, a.note_takes) = (life, takes);
+            a.row_exact.iter_mut().for_each(|e| *e = false);
+            a.draw(canvas);
+            assert_eq!((a.note_buttons(first), a.note_state(first).0.as_str()), (buttons.clone(), i18n::tr(text)), "{life:?} {takes:?}");
+            assert_eq!(a.hits_notes.iter().filter(|h| h.1 == first).map(|h| h.2).collect::<Vec<_>>(), buttons);
+            // the buttons stand under the lines, one next to the other
+            assert!(a.hits_notes.windows(2).all(|w| w[0].1 != w[1].1 || w[0].0.x + w[0].0.w < w[1].0.x));
+            // in a narrow window in several rows, never beside the text column
+            for width in [90, 200, 330] {
+                let places = a.note_places(first, width, Some(canvas));
+                assert!(places.iter().all(|(_, r)| r.x == 0 || r.x + r.w <= width), "{width}");
+                assert_eq!(
+                    a.note_lines(first, width, Some(canvas)).2 - a.note_lines(first, width, Some(canvas)).0.len() as i32 * 18 - 2,
+                    places.last().map_or(0, |p| p.1.y + 32)
+                );
+            }
+            // Ctrl+Enter does nothing where a session cannot be interrupted
+            assert_eq!(a.send_now(), buttons.contains(&Now));
+        }
+        // before the press it stands there that agents end too, and how many
+        (a.note_life, a.note_takes) = (held(Host::Print, true), Takes::Yes);
+        let words = |a: &App| a.note_lines(first, 2000, Some(canvas)).0.join(" ");
+        assert!(words(a).contains(i18n::tr(Key::NoteNowStops)));
+        a.note_agents = 28;
+        assert!(words(a).contains(&i18n::trf(Key::NoteNowStopsMany, &["28"])));
+        a.note_agents = 0;
+        // a step that takes longer than a session is quiet otherwise: it is not done
+        let s = a.session(path).unwrap().clone();
+        let later = s.end + 5000;
+        assert!(!s.is_running(later) && a.runs(&s, later));
+        a.note_life = held(Host::Terminal, false);
+        assert!(!a.runs(&s, later));
+        // Tab from the line to the buttons and on, Shift+Tab back
+        let life = held(Host::Print, true);
+        (a.note_life, a.note_takes, a.note_on) = (life, Takes::Yes, true);
+        assert!(a.note_key(VK_TAB, false) && !a.note_on && a.note_focus == Some((first, Now)));
+        assert!(a.note_focus_key(VK_TAB, false) && a.note_focus == Some((first, Cancel)));
+        assert!(a.note_focus_key(VK_TAB, true) && a.note_focus_key(VK_TAB, true) && a.note_on && a.note_focus.is_none());
+        assert!(a.note_key(VK_TAB, false) && a.note_focus_key(VK_TAB, false));
+        // Enter on Cancel: the message is gone from the disk and from the steps, the other one stays
+        let rows = a.timeline.as_ref().unwrap().rows.len();
+        assert!(a.note_focus_key(VK_RETURN, false) && a.note_focus.is_none());
+        assert_eq!(notes::list(root, path).iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["sec\u{f3}nd"]);
+        a.draw(canvas);
+        assert_eq!((a.timeline.as_ref().unwrap().rows.len(), a.row_heights.len()), (rows - 1, rows - 1));
+        // the mouse
+        (a.note_life, a.note_takes) = (life, Takes::Yes);
+        a.row_exact.iter_mut().for_each(|e| *e = false);
+        a.draw(canvas);
+        let r = a.hits_notes.iter().find(|h| h.2 == Cancel).unwrap().0;
+        assert!(a.click(r.x + 3, r.y + 3) && a.notes.is_empty() && !a.note_on);
+        assert!(notes::list(root, path).is_empty());
+    }
+
+    /// Older steps come in while the user reads further up, searches and switches: the row under the eyes stays in its place.
+    #[test]
+    fn older_steps_do_not_move_what_is_read() {
+        let d = std::env::temp_dir().join("trayhawk").join(format!("test-older-{}", std::process::id()));
+        let (mut a, canvas) = app_with_image(&d, 1.0);
+        let session = |name: &str, n: usize| {
+            let p = d.join(name);
+            let line = |i: usize| {
+                let words = "some words ".repeat(1 + i * 7 % 90);
+                format!("{{\"type\":\"assistant\",\"timestamp\":\"2026-12-07T{:02}:{:02}:{:02}.000Z\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{name} {i} {words}\"}}]}}}}
+", i / 3600, i / 60 % 60, i % 60)
+            };
+            std::fs::write(&p, (0..n).map(line).collect::<String>()).unwrap();
+            p
+        };
+        let (long, other) = (session("long", 12_000), session("other", 300));
+        // a window handle that takes no messages: the threads run as in the program
+        a.hwnd = 1;
+        a.select(long.clone());
+        a.open_selected();
+        // one batch after the other, however many wait: on a busy computer the reading thread is far ahead of this one
+        let one_batch = |a: &mut App| {
+            let (id, news) = a.steps_in.recv_timeout(std::time::Duration::from_secs(60)).expect("the reading thread goes on");
+            a.take_news(id, news)
+        };
+        while a.timeline.as_ref().unwrap().rows.is_empty() {
+            one_batch(&mut a);
+        }
+        a.draw(&canvas);
+        assert!(a.follow_end && a.timeline.as_ref().unwrap().rows.last().unwrap().step.text.starts_with("long 11999 "));
+        a.scroll_panel(Panel::Right, -700);
+        a.draw(&canvas);
+        let seen = |a: &App| {
+            let tl = a.timeline.as_ref().unwrap();
+            let mut y = -a.right.offset;
+            for (i, h) in a.row_heights.iter().enumerate() {
+                if y >= 0 {
+                    return (tl.rows[i].seq(), y);
+                }
+                y += h;
+            }
+            unreachable!()
+        };
+        let before = seen(&a);
+        let mut batches = 0;
+        while a.timeline.as_ref().unwrap().loading {
+            if one_batch(&mut a) {
+                batches += 1;
+                a.draw(&canvas);
+                assert_eq!(seen(&a), before, "batch {batches}");
+            }
+        }
+        assert_eq!(a.timeline.as_ref().unwrap().rows.len(), 12_000);
+        assert!(batches > 3, "{batches}");
+        // the search takes several drawings, then it knows every step
+        a.search_key(0x46, true, false);
+        for u in "long 1".encode_utf16() {
+            a.search_char(u);
+        }
+        a.draw(&canvas);
+        let place = a.search.current.map(|c| a.timeline.as_ref().unwrap().rows[a.search.rows[c]].seq()).expect("a match at once");
+        while a.search_goes_on() {
+            a.draw(&canvas);
+        }
+        assert_eq!(a.search.rows.len(), 1 + 10 + 100 + 1000 + 2000);
+        assert_eq!(a.search.current.map(|c| a.timeline.as_ref().unwrap().rows[a.search.rows[c]].seq()), Some(place), "the current match stays");
+        a.search_key(VK_ESCAPE, false, false);
+        // away and back: the steps are there at once, only what was added is read
+        a.select(other);
+        a.open_selected();
+        assert_eq!(a.kept.len(), 1);
+        {
+            use std::io::Write;
+            let line = "{\"type\":\"assistant\",\"timestamp\":\"2026-12-07T23:00:00.000Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"added\"}]}}
+";
+            std::fs::File::options().append(true).open(&long).unwrap().write_all(line.as_bytes()).unwrap();
+        }
+        a.select(long);
+        a.open_selected();
+        assert!(a.timeline.as_ref().unwrap().rows.len() >= 12_000 && a.follow_end);
+        let wait = std::time::Instant::now();
+        while a.timeline.as_ref().unwrap().rows.len() < 12_001 {
+            assert!(wait.elapsed().as_secs() < 30);
+            a.take_steps();
+        }
+        a.draw(&canvas);
+        assert_eq!(a.timeline.as_ref().unwrap().rows.last().unwrap().step.text, "added");
+        assert_eq!(a.right.offset, a.right_metrics().max());
+        a.leave();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Switching between real sessions: TRAYHAWK_BENCH names a file with one main transcript per line. Prints numbers only.
+    #[test]
+    #[ignore]
+    fn bench_switch() {
+        let Ok(list) = std::env::var("TRAYHAWK_BENCH") else { return };
+        let d = std::env::temp_dir().join("trayhawk").join("bench");
+        let (mut a, canvas) = app_with_image(&d, 1.0);
+        a.draw(&canvas);
+        // a window handle that takes no messages: the threads run as in the program
+        a.hwnd = 1;
+        crate::reader::hurry(true);
+        // the accounts of this computer, without writing anything
+        (a.home, a.data_dir, a.config.show_costs) = (std::env::var_os("USERPROFILE").map(PathBuf::from), None, false);
+        a.tick();
+        let mut ticks: Vec<f64> = (0..5)
+            .map(|_| {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let start = std::time::Instant::now();
+                a.tick();
+                start.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        ticks.sort_by(f64::total_cmp);
+        println!("BENCH tick {:.1} to {:.1} ms, {} sessions", ticks[0], ticks[4], a.sessions.len());
+        let paths: Vec<PathBuf> = std::fs::read_to_string(list).unwrap().lines().map(PathBuf::from).collect();
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        for (n, path) in paths.iter().enumerate() {
+            let start = std::time::Instant::now();
+            a.select(path.clone());
+            a.open_selected();
+            let rows = |a: &App| a.timeline.as_ref().unwrap().rows.len();
+            let loading = |a: &App| a.timeline.as_ref().unwrap().loading;
+            let (opened, first) = (ms(start), rows(&a));
+            a.draw(&canvas);
+            let drawn = ms(start);
+            let (mut steps, mut longest) = ((first > 0).then_some(drawn), 0f64);
+            while loading(&a) && start.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let frame = std::time::Instant::now();
+                if a.take_steps() {
+                    a.draw(&canvas);
+                    longest = longest.max(ms(frame));
+                    if rows(&a) > 0 && steps.is_none() {
+                        steps = Some(ms(start));
+                    }
+                }
+            }
+            let tl = a.timeline.as_ref().unwrap();
+            println!(
+                "BENCH {}: opened {opened:.1} ms, drawn {drawn:.1} ms with {first} steps, steps after {:.1} ms; longest frame {longest:.1} ms; after {:.0} ms {} steps, {:.1} MB, all read {}",
+                n + 1, steps.unwrap_or(-1.0), ms(start), tl.rows.len(), tl.bytes as f64 / 1e6, !tl.loading
+            );
+        }
+        // the first steps alone, without the window
+        for (n, path) in paths.iter().enumerate() {
+            let agents: Vec<(PathBuf, i64)> = agent_files(&path.with_extension("")).into_iter().map(|(p, m, _)| (p, m)).collect();
+            let mut r = Reader::new(path);
+            let start = std::time::Instant::now();
+            r.prepare(agents);
+            let b = r.older(&std::sync::atomic::AtomicBool::new(false)).unwrap();
+            println!("BENCH first {}: {:.1} ms, {} steps, {:.1} MB read", n + 1, ms(start), b.rows.len(), r.read as f64 / 1e6);
+        }
+        // where the time of a return goes
+        for (n, path) in paths.iter().enumerate() {
+            a.select(path.clone());
+            let start = std::time::Instant::now();
+            a.open_selected();
+            let opened = ms(start);
+            a.align_rows();
+            let aligned = ms(start);
+            a.draw(&canvas);
+            let drawn = ms(start);
+            a.draw(&canvas);
+            println!(
+                "BENCH back {}: open {opened:.1}, rows {:.1}, draw {:.1}, draw again {:.1} ms, {} steps",
+                n + 1,
+                aligned - opened,
+                drawn - aligned,
+                ms(start) - drawn,
+                a.row_heights.len()
+            );
+        }
+        // twenty quick switches, then back to each
+        let mut worst = [0f64; 2];
+        for k in 0..20 {
+            let start = std::time::Instant::now();
+            a.select(paths[k * 7 % paths.len()].clone());
+            a.open_selected();
+            a.draw(&canvas);
+            let t = ms(start);
+            worst = [worst[0] + t, worst[1].max(t)];
+        }
+        println!(
+            "BENCH 20 switches: {:.1} ms on average, {:.1} ms at most; kept {} sessions, {:.1} MB",
+            worst[0] / 20.0,
+            worst[1],
+            a.kept.len(),
+            a.kept.iter().map(|t| t.bytes).sum::<usize>() as f64 / 1e6
+        );
     }
 }

@@ -36,4 +36,4 @@ not add any.
 
 ## Privacy
 
-Keep the promises in [PRIVACY.md](PRIVACY.md): no network, no credentials, nothing from a transcript written to disk except an image copy that the user opens (see PRIVACY.md).
+Keep the promises in [PRIVACY.md](PRIVACY.md): no network, no credentials, and nothing written to disk that is not listed there.

@@ -20,8 +20,16 @@ whether that file exists, to leave folders without a sign-in out of the tray too
 - **`.claude.json`** only when you use an `{email}` template in the settings (in `name`, `limits_key`,
   `default_name` or `default_limits_key`; a default template covers every subscription folder); only the e-mail address
   is kept from it.
-- **`settings.json`** of an account folder only when you turn the limits and alerts on, undo them or ask for their
-  status.
+- **`settings.json`** of an account folder only when you turn the limits and alerts or the messages on, undo them or ask for their
+  status, and while a message waits: whether the account has the hook (then also `.claude\settings.json` and
+  `.claude\settings.local.json` of the folder the session works in).
+- **`<account folder>\sessions\*.json`** and the command line of the process named there, for the session you have open: whether it runs, and whether
+  a script, a terminal or an app holds it. To hand over a message, TrayHawk also reads the command lines of all running
+  `claude*` processes and the `sessions` files for other sessions that have a message waiting, to see whether
+  another process already runs the session; all of this stays on your PC.
+- **The environment of one `claude -p` process**, only when you press Send now. It goes straight into the process that continues the
+  session and is neither kept nor shown. The command lines of the shells that session started are read then too (for PowerShell
+  the command stands in the environment of its shell), to find the step that is stopped.
 - **The Windows light or dark mode** of the apps and of the taskbar from the registry, read-only. At a start
   without a settings file sometimes also the list of tray icons Windows 11 remembers (`Control Panel\NotifyIconSettings`), only to see
   whether TrayHawk ran here before; nothing of it is kept.
@@ -40,6 +48,15 @@ whether that file exists, to leave folders without a sign-in out of the tray too
   notification type, the time and, for an event from a sub-agent, its `agent_id` (a short identifier of the sub-agent).
   No message, prompt, tool input or path is stored. Events TrayHawk does not use are not written. A file above 256 KiB
   is renamed to `.jsonl.1`, replacing an older one.
+- **`%USERPROFILE%\.trayhawk\messages`**: only when you write to a session: your messages, when they were read, and which session
+  they belong to; after Send now also what the continued session printed and the options it
+  was started with, and until the session has read it which commands were stopped. Options can hold secrets: a key written into
+  `--mcp-config` or `--settings` on the command line stands in the file `<number>.options` as it was given there. Deleted after 30 days. They are handed to Claude Code on this computer (by its hook, or by starting
+  `claude --resume` for a finished session), which then works with them like with anything else you type there.
+- **The file of `app_messages_file`**, only when you set it in `config.json`: your messages to sessions that are open in the
+  Claude app, with the time, the title and the id of the session. TrayHawk only appends to it and never deletes it.
+- **`%LOCALAPPDATA%\TrayHawk\sums.bin`**: only with costs switched on: the counted tokens and amounts, with the paths of the
+  transcripts and how far each was counted. Nothing of what was said. You can delete it; the next start counts again.
 - **`%LOCALAPPDATA%\TrayHawk\setup`**: a note of each change made to a `settings.json` so that Undo can reverse it.
 - **Error notes** in `%LOCALAPPDATA%\TrayHawk` (for example `hook-error.txt`) when the status line or a hook fails. A note can contain
   the path of a file, which may include your Windows user name. Notes stay on your PC.
@@ -74,7 +91,8 @@ The content of Claude's thinking is never shown. The timeline only shows that a 
 
 ## Starting other programs
 
-TrayHawk starts only what you ask for: a clicked link opens in your browser, a clicked thumbnail opens in your image
+TrayHawk starts only what you ask for: a message to a finished session starts `claude -p --resume`, **Send now** ends the process of
+the open session and the step it was at, and starts the session again the same way (see [docs/messages.md](docs/messages.md)); a clicked link opens in your browser, a clicked thumbnail opens in your image
 viewer, and the status line runs the command you gave with `--then` or `--then-base64`, if any. "Refresh limits now"
 in the tray menu runs the program of `limits_refresh_command` from your settings, only when you set it and click it
 (without a shell and a window, ended after 60 seconds). "Add account..." and

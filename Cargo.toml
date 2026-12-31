@@ -1,6 +1,6 @@
 [package]
 name = "trayhawk"
-version = "0.4.0"
+version = "0.7.0"
 edition = "2021"
 authors = ["ARLing s. r. o."]
 build = "build.rs"

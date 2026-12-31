@@ -19,6 +19,8 @@ pub struct LineEdit {
     pub caret: usize,
     /// The whole text is selected: typing replaces it.
     pub all: bool,
+    /// Characters that fit in (0: MAX_QUERY).
+    pub cap: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +55,7 @@ impl LineEdit {
     /// True on change.
     pub fn insert(&mut self, s: &str) -> bool {
         let line = s.split(['\r', '\n']).next().unwrap_or("");
-        let room = MAX_QUERY.saturating_sub(self.len());
+        let room = if self.cap > 0 { self.cap } else { MAX_QUERY }.saturating_sub(self.len());
         let add: String = line.chars().filter(|c| !c.is_control()).take(room).collect();
         if add.is_empty() {
             return false;
@@ -120,7 +122,7 @@ impl LineEdit {
     }
 
     pub fn clear(&mut self) {
-        *self = LineEdit::default();
+        *self = LineEdit { cap: self.cap, ..LineEdit::default() };
     }
 
     /// Ctrl+A, and Ctrl+F in an open field.
@@ -231,8 +233,8 @@ pub struct Search {
     /// Indexes of the matching rows of the selected timeline, and the current one (an index into `rows`).
     pub rows: Vec<usize>,
     pub current: Option<usize>,
-    /// What `rows` were computed for: (timeline path, timeline version, number of rows, query version).
-    pub rows_key: Option<(PathBuf, u64, usize, u64)>,
+    /// What `rows` belong to: timeline path and query version.
+    pub rows_key: Option<(PathBuf, u64)>,
     /// The last query, for F3 with the field closed.
     pub last: String,
 }
@@ -292,11 +294,17 @@ impl Search {
         true
     }
 
-    /// The matching rows among the texts of the timeline rows; keeps the current row when it still matches.
-    pub fn rows_in<'a>(&mut self, texts: impl Iterator<Item = &'a str>) {
+    /// The matching rows of the timeline; keeps the current row when it still matches.
+    pub fn set_rows(&mut self, rows: Vec<usize>) {
         let old = self.current.and_then(|c| self.rows.get(c).copied());
-        self.rows = if self.query.is_empty() { Vec::new() } else { texts.enumerate().filter(|(_, t)| fold(t).contains(&self.query)).map(|(i, _)| i).collect() };
-        self.current = old.and_then(|r| self.rows.iter().position(|&x| x == r));
+        self.rows = rows;
+        self.current = old.and_then(|r| self.rows.binary_search(&r).ok());
+    }
+
+    #[cfg(test)]
+    fn rows_in<'a>(&mut self, texts: impl Iterator<Item = &'a str>) {
+        let rows = texts.enumerate().filter(|(_, t)| fold(t).contains(&self.query)).map(|(i, _)| i).collect();
+        self.set_rows(rows);
     }
 
     /// F3 (forward) and Shift+F3: the next or previous matching row, round; returns the row index.
@@ -584,11 +592,11 @@ mod tests {
 
     #[test]
     fn fold_case_and_diacritics() {
-        assert_eq!(fold("\u{10c}ERVEN\u{dd} \u{13d}ad \u{17d}\u{13a}tok"), "cerveny lad zltok");
+        assert_eq!(fold("\u{10c}A\u{dd} \u{13d}ab \u{17d}\u{13a}p"), "cay lab zlp");
         assert_eq!(fold("\u{dc}BER Stra\u{df}e \u{c9}t\u{e9}"), "uber stra\u{df}e ete");
         assert_eq!(fold("Dark Mode 42"), "dark mode 42");
         assert_eq!(fold("\u{4e2d}\u{1f600}"), "\u{4e2d}\u{1f600}");
-        assert!(fold("Uprav \u{161}abl\u{f3}nu").contains(&fold("SABLONU")));
+        assert!(fold("Edit the t\u{e9}mpl\u{e1}te").contains(&fold("TEMPLATE")));
     }
 
     #[test]
@@ -647,22 +655,22 @@ mod tests {
     #[test]
     fn names_match_in_any_order_without_diacritics() {
         let q = |s: &str| words(&fold(s));
-        let name = fold("Oprav prihl\u{e1}senie na webe \u{17d}ilina");
-        for s in ["zilina oprav", "PRIHLASENIE", "prihl\u{e1}s web", "  na   oprav "] {
+        let name = fold("Repair the l\u{f3}gin on the web of \u{17d}agreb");
+        for s in ["zagreb repair", "LOGIN", "l\u{f3}g web", "  on   repair "] {
             assert!(has_words(&name, &q(s)), "{s}");
         }
-        assert!(!has_words(&name, &q("oprav kosice")), "every word is needed");
+        assert!(!has_words(&name, &q("repair berlin")), "every word is needed");
         assert!(has_words(&name, &[]));
     }
 
     #[test]
     fn found_ranges_point_into_the_written_text() {
         let q = |s: &str| words(&fold(s));
-        let text = "Prihl\u{e1}senie: \u{17d}ilina \u{17e}ije";
+        let text = "L\u{f3}gin: \u{17d}agreb \u{17e}ag";
         let marked = |s: &str| found_ranges(text, &q(s)).into_iter().map(|(a, b)| &text[a..b]).collect::<Vec<_>>();
-        assert_eq!(marked("hlas"), ["hl\u{e1}s"]);
-        assert_eq!(marked("zi"), ["\u{17d}i", "\u{17e}i"]);
-        assert_eq!(marked("prihla senie"), ["Prihl\u{e1}senie"], "two that touch are one");
+        assert_eq!(marked("ogi"), ["\u{f3}gi"]);
+        assert_eq!(marked("za"), ["\u{17d}a", "\u{17e}a"]);
+        assert_eq!(marked("lo gin"), ["L\u{f3}gin"], "two that touch are one");
         assert_eq!(marked("nothing"), Vec::<&str>::new());
         // a letter whose small form has two characters, and one outside the basic plane
         for t in ["\u{130}stanbul \u{1f600} done", "\u{1f600}\u{1f600}", ""] {

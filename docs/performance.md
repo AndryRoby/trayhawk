@@ -67,8 +67,8 @@ processor time.
 
 ## Size
 
-`trayhawk.exe` is 2.54 MB (2,542,592 bytes, in 0.3.3 2,024,448: half of the difference is the hawk, drawn for each display
-scale) and `trayhawk-cli.exe` 0.69 MB (685,056 bytes). Both have the C
+In 0.7.0 `trayhawk.exe` is 2.89 MB (2,889,216 bytes) and `trayhawk-cli.exe` 0.73 MB (726,016 bytes). In 0.4.0 `trayhawk.exe` had
+2,542,592 bytes and in 0.3.3 2,024,448: half of that difference is the hawk, drawn for each display scale. Both have the C
 runtime linked in, so they need no Visual C++ Redistributable.
 
 ## What was measured

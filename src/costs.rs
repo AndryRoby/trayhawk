@@ -878,6 +878,200 @@ impl CostScanner {
     }
 }
 
+// --- The counted sums on disk ---
+
+/// Names the format; the version of TrayHawk is in the file too, because its prices are part of the sums.
+const SAVED: &str = "TrayHawk sums 1";
+/// Between two times the sums are written.
+const SAVE_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// Writes numbers and texts one after another.
+#[derive(Default)]
+struct Bytes(Vec<u8>);
+
+impl Bytes {
+    fn num(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn text(&mut self, s: &str) {
+        self.num(s.len() as u64);
+        self.0.extend_from_slice(s.as_bytes());
+    }
+    fn path(&mut self, p: &Path) {
+        self.text(&p.to_string_lossy());
+    }
+    fn summary(&mut self, s: &Summary) {
+        for v in [s.usage.input, s.usage.output, s.usage.cache_write_5m, s.usage.cache_write_1h, s.usage.cache_read, s.usd.to_bits(), s.requests] {
+            self.num(v);
+        }
+        self.num(s.unpriced.len() as u64);
+        s.unpriced.iter().for_each(|m| self.text(m));
+    }
+    fn tally(&mut self, t: &Tally) {
+        self.summary(&t.sum);
+        self.num(t.prices.len() as u64);
+        for (model, fast, geo) in &t.prices {
+            self.text(model);
+            self.num(*fast as u64 | (*geo as u64) << 1);
+        }
+        let mut kept: Vec<Packed> = t.recent.iter().map(|(&key, k)| Packed { key, tokens: k.tokens, price: k.price }).chain(t.kept.iter().copied()).collect();
+        kept.sort_unstable_by_key(|p| p.key);
+        self.num(kept.len() as u64);
+        for p in &kept {
+            let Packed { key, tokens, price } = *p;
+            self.num(key);
+            tokens.iter().for_each(|v| self.0.extend_from_slice(&v.to_le_bytes()));
+            self.0.extend_from_slice(&price.to_le_bytes());
+        }
+    }
+}
+
+/// Reads what `Bytes` wrote; None as soon as anything does not fit.
+struct Taken<'a>(&'a [u8]);
+
+impl<'a> Taken<'a> {
+    fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (a, b) = self.0.split_at_checked(n)?;
+        self.0 = b;
+        Some(a)
+    }
+    fn num(&mut self) -> Option<u64> {
+        self.bytes(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    }
+    /// A number of items of at least `size` bytes each.
+    fn count(&mut self, size: usize) -> Option<usize> {
+        self.num().map(|n| n as usize).filter(|n| n.checked_mul(size).is_some_and(|b| b <= self.0.len()))
+    }
+    fn text(&mut self) -> Option<String> {
+        let n = self.count(1)?;
+        String::from_utf8(self.bytes(n)?.to_vec()).ok()
+    }
+    fn path(&mut self) -> Option<PathBuf> {
+        self.text().map(PathBuf::from)
+    }
+    fn summary(&mut self) -> Option<Summary> {
+        let mut v = [0; 7];
+        for x in &mut v {
+            *x = self.num()?;
+        }
+        let usage = Usage { input: v[0], output: v[1], cache_write_5m: v[2], cache_write_1h: v[3], cache_read: v[4] };
+        let unpriced = (0..self.count(8)?).map(|_| self.text()).collect::<Option<_>>()?;
+        Some(Summary { usage, usd: f64::from_bits(v[5]), requests: v[6], unpriced })
+    }
+    fn tally(&mut self) -> Option<Tally> {
+        let sum = self.summary()?;
+        let prices = (0..self.count(16)?).map(|_| Some((self.text()?, self.num()?))).collect::<Option<Vec<_>>>()?;
+        let prices = prices.into_iter().map(|(model, f)| (model, f & 1 != 0, f & 2 != 0)).collect();
+        let kept = (0..self.count(30)?)
+            .map(|_| {
+                let key = self.num()?;
+                let mut tokens = [0; 5];
+                for t in &mut tokens {
+                    *t = u32::from_le_bytes(self.bytes(4)?.try_into().unwrap());
+                }
+                Some(Packed { key, tokens, price: u16::from_le_bytes(self.bytes(2)?.try_into().unwrap()) })
+            })
+            .collect::<Option<_>>()?;
+        Some(Tally { recent: HashMap::new(), kept, prices, sum })
+    }
+}
+
+fn checksum(b: &[u8]) -> u64 {
+    b.chunks(8).fold(0xcbf2_9ce4_8422_2325, |h, c| {
+        let mut v = [0; 8];
+        v[..c.len()].copy_from_slice(c);
+        (h ^ u64::from_le_bytes(v)).wrapping_mul(0x0100_0000_01b3).rotate_left(23)
+    })
+}
+
+impl CostScanner {
+    /// The sums and how far every transcript was counted: paths and numbers, nothing of what was said.
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Bytes::default();
+        b.text(SAVED);
+        b.text(env!("CARGO_PKG_VERSION"));
+        b.text(&self.month);
+        b.num(self.accounts.len() as u64);
+        for (dir, a) in &self.accounts {
+            b.path(dir);
+            b.num(a.with_month as u64);
+            b.tally(&a.month);
+            b.num(a.sessions.len() as u64);
+            let mut place: HashMap<&Path, u64> = HashMap::new();
+            for (i, (path, s)) in a.sessions.iter().enumerate() {
+                place.insert(path, i as u64);
+                b.path(path);
+                b.num(s.changed_at as u64);
+                b.num(s.tally.is_some() as u64);
+                match &s.tally {
+                    Some(t) => b.tally(t),
+                    None => b.summary(&s.sealed),
+                }
+            }
+            let files: Vec<_> = a.files.iter().filter_map(|(p, f)| Some((p, f, *place.get(&*f.session)?))).collect();
+            b.num(files.len() as u64);
+            for (path, f, session) in files {
+                b.path(path);
+                // an unfinished last line is read again
+                b.num(f.pos - f.rest.len() as u64);
+                b.num(f.skip as u64);
+                b.num(session);
+            }
+        }
+        let sum = checksum(&b.0);
+        b.num(sum);
+        b.0
+    }
+
+    /// None: not written by this version, or damaged. Then everything is counted anew.
+    fn from_bytes(b: &[u8]) -> Option<CostScanner> {
+        let (b, sum) = b.split_at_checked(b.len().checked_sub(8)?)?;
+        if checksum(b) != u64::from_le_bytes(sum.try_into().ok()?) {
+            return None;
+        }
+        let mut t = Taken(b);
+        if t.text()? != SAVED || t.text()? != env!("CARGO_PKG_VERSION") {
+            return None;
+        }
+        let mut sc = CostScanner { month: t.text()?, ..Default::default() };
+        for _ in 0..t.count(8)? {
+            let dir = t.path()?;
+            let mut a = AccountScan { with_month: t.num()? != 0, month: t.tally()?, ..Default::default() };
+            let mut paths: Vec<Arc<Path>> = Vec::new();
+            for _ in 0..t.count(8)? {
+                let path: Arc<Path> = Arc::from(t.path()?);
+                let changed_at = t.num()? as i64;
+                let s = if t.num()? != 0 {
+                    SessionSum { tally: Some(t.tally()?), sealed: Summary::default(), changed_at }
+                } else {
+                    SessionSum { tally: None, sealed: t.summary()?, changed_at }
+                };
+                paths.push(path.clone());
+                a.sessions.insert(path, s);
+            }
+            for _ in 0..t.count(8)? {
+                let path = t.path()?;
+                let (pos, skip) = (t.num()?, t.num()? != 0);
+                let session = paths.get(t.num()? as usize)?.clone();
+                a.files.insert(path, FileScan { pos, skip, ..FileScan::new(session) });
+            }
+            sc.accounts.insert(dir, a);
+        }
+        Some(sc)
+    }
+
+    /// Written aside first, so a file is never half written.
+    pub fn save(&self, file: &Path) -> std::io::Result<()> {
+        let aside = file.with_extension("new");
+        std::fs::write(&aside, self.to_bytes())?;
+        std::fs::rename(&aside, file)
+    }
+
+    pub fn load(file: &Path) -> Option<CostScanner> {
+        Self::from_bytes(&std::fs::read(file).ok()?)
+    }
+}
+
 // --- Worker thread ---
 
 /// Time between two rounds of the worker.
@@ -899,15 +1093,18 @@ pub struct CostWorker {
 }
 
 impl CostWorker {
-    pub fn start(window: HWND, message: u32) -> CostWorker {
+    /// `saved`: the file that keeps the sums over a restart (None: they are not kept).
+    pub fn start(window: HWND, message: u32, saved: Option<PathBuf>) -> CostWorker {
         let shared: Arc<(Mutex<WorkerState>, Condvar)> = Arc::default();
         let s = shared.clone();
-        std::thread::spawn(move || Self::run(s, window, message));
+        std::thread::spawn(move || Self::run(s, window, message, saved));
         CostWorker { shared }
     }
 
-    fn run(s: Arc<(Mutex<WorkerState>, Condvar)>, window: HWND, message: u32) {
-        let mut scanner = CostScanner::default();
+    fn run(s: Arc<(Mutex<WorkerState>, Condvar)>, window: HWND, message: u32, saved: Option<PathBuf>) {
+        let mut scanner = saved.as_deref().and_then(CostScanner::load).unwrap_or_default();
+        let mut saved_at: Option<Instant> = None;
+        let mut unsaved = false;
         let mut first = true;
         loop {
             let (dirs, generation) = {
@@ -930,7 +1127,15 @@ impl CostWorker {
             }
             first = false;
             g.done = generation;
+            drop(g);
+            unsaved |= changed;
+            if let Some(file) = saved.as_deref().filter(|_| unsaved && saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY)) {
+                // when it cannot be written, the next start counts everything again
+                let _ = scanner.save(file);
+                (saved_at, unsaved) = (Some(Instant::now()), false);
+            }
             let start = Instant::now();
+            let mut g = s.0.lock().unwrap_or_else(|e| e.into_inner());
             while !g.quit && g.generation == generation {
                 let Some(left) = SCAN_INTERVAL.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) else { break };
                 g = s.1.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
@@ -1545,5 +1750,86 @@ mod tests {
         t.add(&r(30)); // a tie keeps the first one
         let s = t.summary();
         assert_eq!((s.usage.output, s.usage.input, s.requests), (30, 1, 1));
+    }
+
+    #[test]
+    fn saved_sums_go_on_where_they_ended() {
+        let d = temp_dir("saved");
+        let p = d.join("projects").join("p");
+        std::fs::create_dir_all(p.join("a").join("subagents")).unwrap();
+        let t = crate::data::now();
+        let iso = {
+            let c = local_time(t);
+            format!("{:04}-{:02}-{:02}T{:02}:{:02}:00.000Z", c.year, c.month, c.day, c.h, c.m)
+        };
+        let (main, agent, old) = (p.join("a.jsonl"), p.join("a").join("subagents").join("agent-1.jsonl"), p.join("old.jsonl"));
+        std::fs::write(&main, (0..200).map(|i| line(&format!("m{i}"), "r", &iso, 10 + i) + "\n").collect::<String>()).unwrap();
+        std::fs::write(&agent, line("x", "r", &iso, 7) + "\n").unwrap();
+        std::fs::write(&old, line("o", "r", &iso, 5) + "\n").unwrap();
+        set_mtime(&old, t - SEAL_S - 100);
+        let dirs = [d.clone()];
+        let mut sc = CostScanner::default();
+        sc.scan(&dirs, t);
+        let file = d.join("sums.bin");
+        sc.save(&file).unwrap();
+        let mut again = CostScanner::load(&file).unwrap();
+        let same = |a: &CostScanner, b: &CostScanner| {
+            let (a, b) = (a.report(), b.report());
+            a[&d].month == b[&d].month && a[&d].sessions == b[&d].sessions && a[&d].sessions.len() == 2
+        };
+        assert!(same(&sc, &again));
+        // nothing new: nothing is read
+        again.scan(&dirs, t + 1);
+        assert_eq!(again.stats.bytes_read, 0);
+        assert!(same(&sc, &again));
+        // a repeated request with more output replaces the old one, also over the restart; half a line waits
+        let more = line("m5", "r", &iso, 9000) + "\n" + &line("new", "r", &iso, 1) + "\n";
+        let (a, b) = more.split_at(more.len() - 20);
+        let add = |s: &str| std::fs::write(&main, std::fs::read_to_string(&main).unwrap() + s).unwrap();
+        add(a);
+        let mut third = CostScanner::load(&file).unwrap();
+        third.scan(&dirs, t + 2);
+        third.save(&file).unwrap();
+        add(b);
+        let mut fourth = CostScanner::load(&file).unwrap();
+        fourth.scan(&dirs, t + 3);
+        let mut plain = CostScanner::default();
+        plain.scan(&dirs, t + 3);
+        assert!(same(&fourth, &plain) && !same(&fourth, &sc));
+        // anything damaged is not used
+        let good = std::fs::read(&file).unwrap();
+        for i in [0, 9, good.len() / 2, good.len() - 1] {
+            let mut bad = good.clone();
+            bad[i] ^= 1;
+            assert!(CostScanner::from_bytes(&bad).is_none(), "{i}");
+        }
+        for n in [0, 7, 8, good.len() / 3] {
+            assert!(CostScanner::from_bytes(&good[..n]).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The real accounts of this computer: TRAYHAWK_BENCH set. Prints numbers only.
+    #[test]
+    #[ignore]
+    fn bench_saved() {
+        let Some(home) = std::env::var_os("USERPROFILE").filter(|_| std::env::var_os("TRAYHAWK_BENCH").is_some()) else { return };
+        let dirs: Vec<PathBuf> = std::fs::read_dir(home).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("projects").is_dir()).collect();
+        let file = temp_dir("bench-saved").join("sums.bin");
+        let run = |sc: &mut CostScanner, what: &str| {
+            let start = Instant::now();
+            sc.scan(&dirs, crate::data::now());
+            println!("BENCH {what}: {:.0} ms, {} files, {:.1} MB read", start.elapsed().as_secs_f64() * 1e3, sc.stats.files, sc.stats.bytes_read as f64 / 1e6);
+        };
+        let mut sc = CostScanner::default();
+        run(&mut sc, "everything");
+        let start = Instant::now();
+        sc.save(&file).unwrap();
+        println!("BENCH save: {:.0} ms, {:.1} MB", start.elapsed().as_secs_f64() * 1e3, std::fs::metadata(&file).unwrap().len() as f64 / 1e6);
+        let start = Instant::now();
+        let mut again = CostScanner::load(&file).unwrap();
+        println!("BENCH load: {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+        run(&mut again, "after a restart");
+        let _ = std::fs::remove_file(&file);
     }
 }

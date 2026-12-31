@@ -26,6 +26,21 @@ it, right-click its tray icon and pick **Quit**.
 
 > **Like it?** TrayHawk is free and open source. If it saves you some time, you can [buy us a coffee on Ko-fi](https://ko-fi.com/arling).
 
+## New in 0.7.0: Send now
+
+Write to a Claude Code session that a script started with `claude -p`, press **Send now**, and it goes on with your message
+instead of finishing its step first.
+
+- **The click stops** the step that is running with everything that step started (a build, a test), the answer being written, and
+  all agents that work for the session, also those of a workflow. The line above the button names the step and the agents before you click.
+- **It does not stop** what the session had started in the background before, or anything the session did not start.
+- Claude is told which commands were stopped. A stopped command may have done a part of its work.
+
+<img src="docs/message.png" width="500" alt="A message among the steps: Follow the Windows setting by default, please. Under it: waits for the next step, Send now: stops the running step and the agents at work (2), and the buttons Send now and Cancel. Below them the line Write to this session">
+
+Sessions open in a terminal, in the Claude app or in another program cannot be interrupted this way. How it works, step by step:
+[docs/messages.md](docs/messages.md).
+
 ## What you see
 
 **A session waits for you.** "Waiting for approval" in orange, or "waiting for your reply" in blue, under the session (a
@@ -50,6 +65,11 @@ errors of the session you select.
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
   <img alt="The TrayHawk window: accounts and sessions on the left, the timeline of one session on the right" src="docs/screenshot-light.png">
 </picture>
+
+**Write to a session.** Click the quiet line under the steps, write a sentence and press Enter: a working session takes it after
+its next step, a finished one is woken with it, and [Send now](#new-in-070-send-now) (Ctrl+Enter) does not wait for the step. The
+line under the message says when it comes, and **Cancel** takes it back. Working sessions take messages through a hook that
+you [turn on once per account](docs/messages.md).
 
 Also in the window:
 
@@ -138,10 +158,12 @@ How the pace is worked out, limits from your own CSV file and "Refresh limits no
 | --- | --- |
 | Click the tray icon | show the window, click again to hide it |
 | Close the window (X or Alt+F4) | hide it, TrayHawk keeps running in the tray |
-| Right-click the tray icon | Show, Settings, Look, Enable limits and alerts, Open config folder, **Quit** |
+| Right-click the tray icon | Show, Settings, Look, Enable limits and alerts, Messages to working sessions, Open config folder, **Quit** |
 | Right-click an account header | Open Claude Code, Open folder, Settings |
 | Type, or Ctrl+F | search by name and in the steps; Up and Down walk through the sessions |
 | F3 or Shift+F3 | the next or previous matching step |
+| Enter | write to the open session, Enter again sends |
+| Ctrl+Enter | send now: interrupt the session for the message |
 | Esc | close the search, then hide the window |
 | Up, Down, PgUp, PgDn, Home, End | scroll the timeline |
 | F5 | reload |
@@ -183,7 +205,7 @@ The last column is with `show_account_cost` set to `false` in [the settings file
 memory stays about as high as with the window visible.
 
 After each start, and when a new month begins, TrayHawk reads the transcripts of the month to count tokens and prices. For 45 GB that
-took two and a half minutes of one core. `trayhawk.exe` is 2.5 MB (2.0 MB before the looks came) and `trayhawk-cli.exe` 0.7 MB.
+took two and a half minutes of one core. `trayhawk.exe` is 2.9 MB (2.0 MB before the looks came) and `trayhawk-cli.exe` 0.7 MB.
 Side by side on the demo data 0.4.0 needs as much memory as 0.3.3 (10.5 and 10.4 MB of private memory). How it was measured, and how to
 check it on your PC, is in [docs/performance.md](docs/performance.md).
 
@@ -196,13 +218,14 @@ No network, no telemetry, no update check. TrayHawk reads the transcripts in you
 ## Uninstall
 
 1. If you turned on alerts and limits: right-click the tray icon, open **Enable limits and alerts** and pick each account with a check
-   mark to undo it. Do this first, because it needs `trayhawk-cli.exe`. Then restart the Claude Code sessions that are still open.
+   mark to undo it. The same for **Messages to working sessions**. Do this first, because it needs `trayhawk-cli.exe`. Then restart the Claude Code sessions that are still open.
 2. If you ticked "Start with Windows": untick it in Settings. (It is the shortcut `TrayHawk.lnk` in the folder that `shell:startup` opens.)
 3. Right-click the tray icon and pick **Quit**.
-4. Delete the folder you unpacked, and these three:
+4. Delete the folder you unpacked, and these four:
    - `%APPDATA%\TrayHawk` (your settings)
    - `%LOCALAPPDATA%\TrayHawk` (limits, hook events, undo notes)
    - `%TEMP%\TrayHawk` (images you opened, demo data)
+   - `%USERPROFILE%\.trayhawk` (messages you wrote to sessions)
 
 There is no installer and TrayHawk writes nothing to the registry (without a settings file it only looks there whether an earlier version ran here). Two things stay on purpose: the backups
 `settings.json.trayhawk-backup-*` in your Claude Code folders, which you can delete, and the account folders
@@ -214,7 +237,9 @@ There is no installer and TrayHawk writes nothing to the registry (without a set
 - Limits come from the status line of interactive sessions on a subscription, after the first reply. Without TrayHawk
   running, no history is recorded for the pace.
 - Without the hooks a session is only running or done.
-- The timeline shows the last 24 MB of each transcript and at most the last 6,000 steps.
+- Send now works for sessions started with `claude -p`. A session in a terminal, in the Claude app or in another program cannot be
+  interrupted from outside. Three smaller ones are in [docs/limits.md](docs/limits.md#known-limitations-of-messages-and-send-now).
+- The timeline keeps at most about the last 100,000 steps of a session.
 - `settings.json` points to `trayhawk-cli.exe` in the folder TrayHawk runs from. If you move that folder, the account shows as
   "partly on": undo it and turn it on again.
 - The tray balloon is shown without an app identity, so on some systems it may not appear.

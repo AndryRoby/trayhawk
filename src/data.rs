@@ -8,6 +8,7 @@ use crate::watch::{classify, Change, Changes, Item, Watch};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const RUNNING_S: i64 = 90;
@@ -318,7 +319,7 @@ pub fn domain(url: &str) -> String {
 /// the text before {file} is searched for literally anywhere in the message and the file name after it, without extension, is the title.
 /// Otherwise, or when the pattern does not match, the first 60 characters.
 pub fn session_title(first: &str, pattern: Option<&str>) -> String {
-    let prefix = pattern.map(|p| p.split_once("{file}").map(|(a, _)| a).unwrap_or(p)).filter(|p| !p.trim().is_empty());
+    let prefix = pattern_prefix(pattern);
     if let Some(i) = prefix.and_then(|p| first.find(p).map(|i| i + p.len())) {
         let rest = &first[i..];
         let path =
@@ -399,6 +400,8 @@ pub enum StepKind {
     Thinking,
     Tool,
     Error,
+    /// Written by the user in this window: the number of the message (crate::notes).
+    Note(i64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -538,12 +541,44 @@ pub struct TranscriptState {
     pub image_results: Vec<String>,
 }
 
+impl TranscriptState {
+    /// The state in the middle of a transcript (crate::reader starts there).
+    pub(crate) fn set(&mut self, thinking: bool, prompt_seen: bool) {
+        (self.thinking, self.prompt_seen) = (thinking, prompt_seen);
+    }
+    pub(crate) fn thinking(&self) -> bool {
+        self.thinking
+    }
+    pub(crate) fn prompt_seen(&self) -> bool {
+        self.prompt_seen
+    }
+}
+
+/// A long line with nothing but results of tools that show no step: neither an error nor an image. Most of a transcript is
+/// such results, and to know that much they need not be parsed (quotes inside a text are escaped, so the names of the
+/// fields are found only where they are fields).
+fn is_plain_result(line: &str) -> bool {
+    const LONG: usize = 2048;
+    const HEAD: usize = 1000;
+    if line.len() < LONG {
+        return false;
+    }
+    let head = &line[..(HEAD..=HEAD + 3).find(|&i| line.is_char_boundary(i)).unwrap_or(0)];
+    head.contains("\"type\":\"user\"")
+        && line.contains("\"tool_result\"")
+        && !line.contains("\"image\"")
+        && (!line.contains("\"is_error\"") || line.split("\"is_error\"").skip(1).all(|after| after.starts_with(":false")))
+}
+
 /// Steps from one JSONL line. `agent` = agent transcript (an agent's prompt is not shown).
 pub fn steps_from_line(line: &str, agent: bool, st: &mut TranscriptState) -> Vec<Step> {
     let mut out = Vec::new();
     st.image_results.clear();
     let r = line.trim();
-    if r.is_empty() || !(r.contains("\"assistant\"") || r.contains("\"user\"")) {
+    if r.is_empty() || !(r.contains("\"user\"") || r.contains("\"assistant\"")) {
+        return out;
+    }
+    if (agent || st.prompt_seen) && is_plain_result(r) {
         return out;
     }
     let Some(o) = parse(r) else { return out };
@@ -562,7 +597,9 @@ pub fn steps_from_line(line: &str, agent: bool, st: &mut TranscriptState) -> Vec
                     Some("text") => {
                         st.thinking = false;
                         let t = b.get("text").s().unwrap_or("").trim();
-                        if !t.is_empty() {
+                        // Claude Code writes this by itself when it resumes a session that was interrupted
+                        let filler = t == "No response requested." && o.get("message").get("model").s() == Some("<synthetic>");
+                        if !t.is_empty() && !filler {
                             out.push(step(StepKind::Text, icons::TEXT, mask(t)));
                         }
                     }
@@ -634,6 +671,11 @@ pub const MAX_PARTIAL_LINE: usize = 64 * 1024 * 1024;
 const MAX_KEPT_ROOM: usize = 64 * 1024;
 
 impl LineReader {
+    /// Goes on at this place of a file; `skip`: in the middle of a line that is not wanted.
+    pub(crate) fn at(pos: u64, skip: bool) -> LineReader {
+        LineReader { pos, skip, ..LineReader::default() }
+    }
+
     /// Appends new bytes and returns whole lines.
     pub fn push(&mut self, fresh: &[u8]) -> Vec<String> {
         let end = self.rest.len() as u64 + fresh.len() as u64;
@@ -839,14 +881,28 @@ pub const HEADER_BYTES: u64 = 4 * 1024 * 1024;
 /// Title and start from the transcript header (reads at most the first 4 MB). A continuation summary is not a human message:
 /// the title is the first real message after it; until it arrives, the continuation label plus the start of the summary.
 pub fn session_header(path: &Path, pattern: Option<&str>) -> (Option<String>, Option<i64>) {
-    let (title, start, _) = session_opening(path, pattern);
+    let (title, start, _, _) = session_opening(path, pattern);
     (title, start)
 }
 
-/// session_header and the start of the first human message as it was written (for the search). Stops at that message.
-fn session_opening(path: &Path, pattern: Option<&str>) -> (Option<String>, Option<i64>, Option<String>) {
+/// The fixed beginning of the title pattern, None without one.
+fn pattern_prefix(pattern: Option<&str>) -> Option<&str> {
+    pattern.map(|p| p.split_once("{file}").map(|(a, _)| a).unwrap_or(p)).filter(|p| !p.trim().is_empty())
+}
+
+/// Whether a program wrote this first message, not a person in the Claude app, in an editor or in a terminal.
+fn is_scripted(o: &J) -> bool {
+    o.get("entrypoint").s().is_some_and(|e| e.starts_with("sdk")) || (o.get("promptSource").s() == Some("sdk") && matches!(o.get("origin"), J::Null))
+}
+
+/// session_header, the start of the first human message as it was written (for the search), and whether the session stands
+/// aside: with a title pattern in the settings the list shows the tasks it names and what the user began himself; other
+/// sessions of scripts (tests, one question and out) are only found by the search. Stops at that message.
+#[allow(clippy::type_complexity)]
+fn session_opening(path: &Path, pattern: Option<&str>) -> (Option<String>, Option<i64>, Option<String>, bool) {
+    let prefix = pattern_prefix(pattern);
     use std::io::BufRead;
-    let Ok(f) = std::fs::File::open(path) else { return (None, None, None) };
+    let Ok(f) = std::fs::File::open(path) else { return (None, None, None, false) };
     let mut start = None;
     let mut continuation = None;
     for r in std::io::BufReader::with_capacity(64 * 1024, f.take(HEADER_BYTES)).split(b'\n') {
@@ -871,13 +927,15 @@ fn session_opening(path: &Path, pattern: Option<&str>) -> (Option<String>, Optio
                             continue;
                         }
                         let first = shorten(&mask(&t), FIRST_MESSAGE);
-                        return (Some(session_title(&t, pattern)), time, Some(first));
+                        let aside = continuation.is_none() && prefix.is_some_and(|p| !t.contains(p)) && is_scripted(&o);
+                        return (Some(session_title(&t, pattern)), time, Some(first), aside);
                     }
                 }
             }
         }
     }
-    (continuation, start, None)
+    let aside = continuation.is_none() && prefix.is_some();
+    (continuation, start, None, aside)
 }
 
 /// How much of the first message a search by name looks through (characters).
@@ -895,7 +953,7 @@ pub struct Opening {
 }
 
 pub fn read_opening(path: &Path, pattern: Option<&str>) -> Opening {
-    let (title, start, first) = session_opening(path, pattern);
+    let (title, start, first, _) = session_opening(path, pattern);
     let others = given_name(path).into_iter().chain(first).collect();
     Opening { title, start, others }
 }
@@ -928,7 +986,10 @@ pub fn title_is_provisional(title: &Option<String>, len: u64) -> bool {
 /// Scanner memory: title and start are read from the file only once, the folders are listed only now and then.
 #[derive(Default)]
 pub struct Scanner {
-    headers: HashMap<PathBuf, (Option<String>, Option<i64>, u64, i64)>,
+    #[allow(clippy::type_complexity)]
+    headers: HashMap<PathBuf, (Option<String>, Option<i64>, u64, i64, bool)>,
+    /// Sessions of the last round that stand aside (session_opening).
+    asides: Vec<Session>,
     agents: HashMap<PathBuf, SessionAgents>,
     folders: HashMap<PathBuf, Folder>,
     changed: Changed,
@@ -1192,6 +1253,11 @@ impl Scanner {
         }
     }
 
+    /// Sessions of scripts left out of the list: the search still finds them.
+    pub fn asides(&self) -> &[Session] {
+        &self.asides
+    }
+
     pub fn recent(&self) -> &[Recent] {
         &self.recent
     }
@@ -1205,6 +1271,18 @@ impl Scanner {
         self.changed.files.contains(transcript) || self.any_change(transcript)
     }
 
+    /// The transcripts of this session that changed in the last round.
+    pub fn changed_in(&self, session: &Path) -> Vec<PathBuf> {
+        let folder = session.with_extension("");
+        self.changed.files.iter().filter(|f| f.as_path() == session || f.starts_with(&folder)).cloned().collect()
+    }
+
+    /// The agent transcripts of a listed session with their change times.
+    pub fn agent_times(&self, session: &Path) -> Option<Vec<(PathBuf, i64)>> {
+        let known = self.agents.get(session).filter(|a| a.walked_at.is_some())?;
+        Some(known.files.iter().map(|(p, m)| (p.clone(), *m)).collect())
+    }
+
     /// Whether anything at all may have changed in the last round in the account folder of this transcript.
     pub fn any_change(&self, transcript: &Path) -> bool {
         self.changed.unknown.iter().any(|d| transcript.starts_with(d)) || !self.folders.keys().any(|d| transcript.starts_with(d))
@@ -1215,6 +1293,7 @@ impl Scanner {
         let mut out = Vec::new();
         let mut last_activity = vec![None; accounts.len()];
         self.changed = Changed::default();
+        self.asides.clear();
         self.recent.clear();
         self.folders.retain(|d, _| accounts.iter().any(|u| &u.dir == d));
         for (ui, u) in accounts.iter().enumerate() {
@@ -1234,11 +1313,11 @@ impl Scanner {
                     last_activity[ui] = Some(last_activity[ui].unwrap_or(0).max(end));
                     continue;
                 }
-                let h = self.headers.entry(path.clone()).or_insert((None, None, u64::MAX, 0));
+                let h = self.headers.entry(path.clone()).or_insert((None, None, u64::MAX, 0, false));
                 // title: read again on each length change while missing; the continuation title at most once per 15 s (reads up to 4 MB)
                 if h.2 != len && title_is_provisional(&h.0, h.2) && (h.0.is_none() || t - h.3 >= 15) {
-                    let (n, z) = session_header(path, self.title_pattern.as_deref());
-                    *h = (n, z, len, t);
+                    let (n, z, _, aside) = session_opening(path, self.title_pattern.as_deref());
+                    *h = (n, z, len, t, aside);
                 }
                 // no human message (only a local command, for example a limit check via /usage) and not running: not real work
                 // (it never moves the account up, not even while it runs: a periodic /usage check is no activity;
@@ -1247,12 +1326,13 @@ impl Scanner {
                     if !running_at(end, t) {
                         continue;
                     }
-                } else {
+                } else if !h.4 {
                     last_activity[ui] = Some(last_activity[ui].unwrap_or(0).max(end));
                 }
                 let start = h.1.unwrap_or(m).min(end);
                 let title = h.0.clone().unwrap_or_else(|| no_prompt().into());
-                out.push(Session { path: path.clone(), account: ui, title, start, end, agents: ag.files.keys().cloned().collect() });
+                let list = if h.4 { &mut self.asides } else { &mut out };
+                list.push(Session { path: path.clone(), account: ui, title, start, end, agents: ag.files.keys().cloned().collect() });
             }
         }
         // running first, then by start, newest first
@@ -1353,15 +1433,24 @@ impl Watcher {
 pub struct Row {
     pub step: Step,
     /// Agent label; None = main session.
-    pub agent: Option<String>,
+    pub agent: Option<Arc<str>>,
     seq: u64,
+    /// Line breaks in the text, so that a long timeline is laid out without reading its texts.
+    breaks: u32,
 }
 
 impl Row {
+    pub(crate) fn new(step: Step, agent: Option<Arc<str>>) -> Row {
+        let breaks = step.text.bytes().filter(|&b| b == b'\n').count() as u32;
+        Row { step, agent, seq: 0, breaks }
+    }
+    pub fn breaks(&self) -> i32 {
+        self.breaks as i32
+    }
     /// A row for tests.
     #[cfg(test)]
     pub fn sample(step: Step, agent: Option<&str>) -> Row {
-        Row { step, agent: agent.map(String::from), seq: 0 }
+        Row::new(step, agent.map(Into::into))
     }
     /// Stable sequence number of the row (not changed by reordering or trimming the start); the window's scroll anchor.
     pub fn seq(&self) -> u64 {
@@ -1371,7 +1460,7 @@ impl Row {
 
 struct Source {
     path: PathBuf,
-    agent: Option<String>,
+    agent: Option<Arc<str>>,
     reader: LineReader,
     state: TranscriptState,
 }
@@ -1390,6 +1479,27 @@ pub struct Timeline {
     pub reordered: bool,
     /// Steps that were assigned a transcript line with an image (the thumbnail source changed: recompute the row height).
     pub images_changed: Vec<ImageRef>,
+    /// Rows added above the others since the window last took this number (then only their heights are new).
+    pub prepended: usize,
+    /// Memory of the rows given by `merge` (crate::reader::row_bytes).
+    pub bytes: usize,
+    /// The number of the topmost row given by `merge`.
+    low: u64,
+    /// The number of this timeline and its reader (None: read by `refresh`), whether older steps are still being read, and
+    /// whether the oldest ones are left out.
+    pub id: u64,
+    pub reader: Option<Arc<std::sync::Mutex<crate::reader::Reader>>>,
+    pub loading: bool,
+    pub cut: bool,
+    /// Messages written in the window that stand among the rows.
+    pub notes: HashSet<i64>,
+}
+
+/// Rows get numbers from here up at the end and down at the start.
+const MIDDLE: u64 = 1 << 40;
+
+fn by_time(a: &Row, b: &Row) -> std::cmp::Ordering {
+    a.step.time.cmp(&b.step.time).then(a.seq.cmp(&b.seq))
 }
 
 impl Timeline {
@@ -1399,11 +1509,88 @@ impl Timeline {
             rows: Vec::new(),
             sources: vec![Source { path: path.to_path_buf(), agent: None, reader: LineReader::default(), state: TranscriptState::default() }],
             loaded: false,
-            counter: 0,
+            counter: MIDDLE,
             version: 0,
             reordered: true,
             images_changed: Vec::new(),
+            prepended: 0,
+            bytes: 0,
+            low: MIDDLE,
+            id: 0,
+            reader: None,
+            loading: false,
+            cut: false,
+            notes: HashSet::new(),
         }
+    }
+
+    /// A timeline filled by a reading thread.
+    pub fn with_reader(id: u64, reader: crate::reader::Reader, path: &Path) -> Timeline {
+        Timeline { id, reader: Some(Arc::new(std::sync::Mutex::new(reader))), ..Timeline::new(path) }
+    }
+
+    /// Takes over what the reading thread found (crate::reader): older rows go above the others, new ones below them.
+    /// Returns true on change.
+    pub fn merge(&mut self, b: crate::reader::Batch) -> bool {
+        if b.restart {
+            self.rows.clear();
+            self.notes.clear();
+            (self.bytes, self.prepended, self.reordered) = (0, 0, true);
+        }
+        for (id, transcript, pos) in b.images {
+            if let Some(o) = self.rows.iter_mut().rev().filter_map(|r| r.step.image.as_mut()).find(|o| o.id == id) {
+                o.transcript = Some((transcript, pos));
+                self.images_changed.push(o.clone());
+            }
+        }
+        self.version += 1;
+        let mut new = b.rows;
+        let (Some(first), Some(last)) = (new.first().map(|r| r.step.time), new.last().map(|r| r.step.time)) else {
+            return b.restart || !self.images_changed.is_empty();
+        };
+        self.bytes += new.iter().map(crate::reader::row_bytes).sum::<usize>();
+        let in_order = self.rows.last().is_none_or(|r| r.step.time <= first);
+        if !in_order && self.rows.first().is_some_and(|r| first <= r.step.time) {
+            // older steps
+            self.low -= new.len() as u64;
+            new.iter_mut().zip(self.low..).for_each(|(r, seq)| r.seq = seq);
+        } else {
+            for r in &mut new {
+                self.counter += 1;
+                r.seq = self.counter;
+            }
+        }
+        if in_order {
+            self.rows.append(&mut new);
+        } else if self.rows.first().is_some_and(|r| last <= r.step.time) {
+            self.prepended += new.len();
+            self.rows.splice(0..0, new);
+        } else {
+            // times that go back in a transcript, or an agent whose first steps come late
+            self.rows.append(&mut new);
+            self.rows.sort_by(by_time);
+            self.reordered = true;
+        }
+        // a session that goes on for days while it is open
+        if self.rows.len() > crate::reader::MAX_STEPS / 10 * 12 {
+            self.rows.drain(..self.rows.len() - crate::reader::MAX_STEPS);
+            self.bytes = self.rows.iter().map(crate::reader::row_bytes).sum();
+            self.reordered = true;
+        }
+        true
+    }
+
+    /// Takes out the messages that are not there any more (`kept`: the numbers of those that are). True when there were some.
+    pub fn drop_notes(&mut self, kept: &HashSet<i64>) -> bool {
+        if self.notes.is_subset(kept) {
+            return false;
+        }
+        self.rows.retain(|r| !matches!(r.step.kind, StepKind::Note(ms) if !kept.contains(&ms)));
+        self.notes.retain(|ms| kept.contains(ms));
+        self.bytes = self.rows.iter().map(crate::reader::row_bytes).sum();
+        self.reordered = true;
+        self.version += 1;
+        true
     }
 
     /// Loads what was added in the session and in the agent transcripts. Returns true on change.
@@ -1419,7 +1606,7 @@ impl Timeline {
         let read_before = if self.loaded { self.sources.len() } else { 0 };
         self.loaded = true;
         for a in new {
-            self.sources.push(Source { agent: Some(agent_label(&a)), path: a, reader: LineReader::default(), state: TranscriptState::default() });
+            self.sources.push(Source { agent: Some(agent_label(&a).into()), path: a, reader: LineReader::default(), state: TranscriptState::default() });
         }
         let mut fresh: Vec<Row> = Vec::new();
         let mut any_truncated = false;
@@ -1442,7 +1629,7 @@ impl Timeline {
             for (pos, line) in lines {
                 for st in steps_from_line(&line, src.agent.is_some(), &mut src.state) {
                     self.counter += 1;
-                    fresh.push(Row { step: st, agent: src.agent.clone(), seq: self.counter });
+                    fresh.push(Row { seq: self.counter, ..Row::new(st, src.agent.clone()) });
                 }
                 // result with an image: assign this transcript line to the "Reads" step with the same id (search from the end, new rows first)
                 for id in std::mem::take(&mut src.state.image_results) {
@@ -1471,7 +1658,6 @@ impl Timeline {
         let at_end = fresh.iter().all(|r| r.step.time >= last);
         let orig_len = self.rows.len();
         self.rows.extend(fresh);
-        let by_time = |a: &Row, b: &Row| a.step.time.cmp(&b.step.time).then(a.seq.cmp(&b.seq));
         if !at_end || any_truncated {
             self.rows.sort_by(by_time);
             self.reordered = true;
@@ -1750,6 +1936,14 @@ mod tests {
     }
 
     #[test]
+    fn the_filler_of_a_resumed_session_is_no_step() {
+        let line = |model: &str, text: &str| format!(r#"{{"type":"assistant","message":{{"model":"{model}","content":[{{"type":"text","text":"{text}"}}]}}}}"#);
+        assert!(steps(&line("<synthetic>", "No response requested."), false).is_empty());
+        assert_eq!(steps(&line("<synthetic>", "You have hit your limit"), false).len(), 1);
+        assert_eq!(steps(&line("claude-opus-5-6", "No response requested."), false).len(), 1);
+    }
+
+    #[test]
     fn agent_without_prompt() {
         let k = steps(SAMPLE, true);
         assert!(!k.iter().any(|k| k.kind == StepKind::Prompt));
@@ -1940,6 +2134,39 @@ mod tests {
         assert!(title_is_provisional(&Some("Continued: x".into()), 10));
         assert!(!title_is_provisional(&Some("Continued: x".into()), HEADER_BYTES));
         assert!(!title_is_provisional(&Some("task-x".into()), 10));
+    }
+
+    /// With a title pattern: tasks and what the user began himself are listed, other sessions of scripts stand aside.
+    #[test]
+    fn sessions_of_scripts_stand_aside() {
+        let root = std::env::temp_dir().join("trayhawk").join(format!("test-aside-{}", std::process::id()));
+        let p = root.join("projects").join("p");
+        std::fs::create_dir_all(&p).unwrap();
+        let put = |name: &str, more: &str, text: &str| {
+            let l = format!("{{\"type\":\"user\",\"timestamp\":\"2026-12-30T10:00:00.000Z\"{more},\"message\":{{\"content\":\"{text}\"}}}}\n");
+            std::fs::write(p.join(format!("{name}.jsonl")), l).unwrap()
+        };
+        put("task", ",\"entrypoint\":\"sdk-cli\"", "You are X. Read the task in work/one.md now");
+        put("script", ",\"entrypoint\":\"sdk-cli\"", "Reply with ready");
+        put("script2", ",\"entrypoint\":\"claude-desktop\",\"promptSource\":\"sdk\"", "One word");
+        put("app", ",\"entrypoint\":\"claude-desktop\",\"promptSource\":\"sdk\",\"origin\":{\"kind\":\"human\"}", "Hello");
+        put("terminal", ",\"entrypoint\":\"cli\",\"promptSource\":\"typed\"", "Fix it");
+        put("old", "", "From an older version");
+        std::fs::write(p.join("empty.jsonl"), "{\"type\":\"system\"}\n").unwrap();
+        let accounts = [Account::sample(&root.to_string_lossy(), "a")];
+        let names = |v: &[Session]| {
+            let mut n: Vec<String> = v.iter().map(|s| s.path.file_stem().unwrap().to_string_lossy().into_owned()).collect();
+            n.sort();
+            n.join(" ")
+        };
+        let mut sc = Scanner::default();
+        let (all, _) = sc.sessions(&accounts, now());
+        assert_eq!((names(&all).as_str(), sc.asides().len()), ("app empty old script script2 task terminal", 0), "without a pattern nothing is left out");
+        sc.set_title_pattern(Some("Read the task in {file}"));
+        let (list, _) = sc.sessions(&accounts, now());
+        assert_eq!((names(&list).as_str(), names(sc.asides()).as_str()), ("app old task terminal", "empty script script2"));
+        drop(sc);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

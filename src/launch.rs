@@ -257,38 +257,38 @@ pub fn plan(term: &Terminal, account: Option<&Path>, cwd: &Path, program: Progra
 }
 
 #[repr(C)]
-struct StartupInfoW {
-    cb: u32,
-    reserved: *mut u16,
-    desktop: *mut u16,
-    title: *mut u16,
-    x: u32,
-    y: u32,
-    x_size: u32,
-    y_size: u32,
-    x_chars: u32,
-    y_chars: u32,
-    fill: u32,
-    flags: u32,
-    show: u16,
-    reserved2_len: u16,
-    reserved2: *mut u8,
-    std_in: isize,
-    std_out: isize,
-    std_err: isize,
+pub(crate) struct StartupInfoW {
+    pub cb: u32,
+    pub reserved: *mut u16,
+    pub desktop: *mut u16,
+    pub title: *mut u16,
+    pub x: u32,
+    pub y: u32,
+    pub x_size: u32,
+    pub y_size: u32,
+    pub x_chars: u32,
+    pub y_chars: u32,
+    pub fill: u32,
+    pub flags: u32,
+    pub show: u16,
+    pub reserved2_len: u16,
+    pub reserved2: *mut u8,
+    pub std_in: isize,
+    pub std_out: isize,
+    pub std_err: isize,
 }
 
 #[repr(C)]
-struct ProcessInformation {
-    process: isize,
-    thread: isize,
-    pid: u32,
-    tid: u32,
+pub(crate) struct ProcessInformation {
+    pub process: isize,
+    pub thread: isize,
+    pub pid: u32,
+    pub tid: u32,
 }
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateProcessW(
+    pub(crate) fn CreateProcessW(
         app: *const u16,
         cmdline: *mut u16,
         pa: *const std::ffi::c_void,
@@ -307,6 +307,9 @@ const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 
 /// Starts the planned process (no handles inherited, no standard handles passed) and closes its handles at once.
 pub fn spawn(l: &Launch) -> Result<(), LaunchError> {
+    if l.new_console && !crate::ffi::may_show("a terminal") {
+        return Ok(());
+    }
     let mut cmd: Vec<u16> = OsStr::new(&l.cmdline).encode_wide().chain(Some(0)).collect();
     let cwd: Vec<u16> = l.cwd.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: zeroed is valid for these plain C structs; the buffers live until the call returns.
@@ -451,7 +454,7 @@ mod tests {
         String::from_utf16(&units).unwrap()
     }
 
-    const SONDA: &str = "C:\\Users\\J\u{e1}n Nov\u{e1}k\\sonda \u{10d} 1\\.claude-o\u{2019}neil";
+    const PROBE: &str = "C:\\Users\\J\u{e1}n Nov\u{e1}k\\probe \u{10d} 1\\.claude-o\u{2019}neil";
 
     #[test]
     fn quote_arg_rules() {
@@ -465,7 +468,7 @@ mod tests {
             "trail space\\",
             "a\\\\b c\\\\",
             "C:\\Users\\J\u{e1}n Nov\u{e1}k\\.claude-work",
-            SONDA,
+            PROBE,
             "tab\there",
         ];
         for s in cases {
@@ -541,11 +544,11 @@ mod tests {
 
     #[test]
     fn env_block_sorted_merged() {
-        let b = env_block(base(), "CLAUDE_CONFIG_DIR", Some(OsStr::new(SONDA))).unwrap();
+        let b = env_block(base(), "CLAUDE_CONFIG_DIR", Some(OsStr::new(PROBE))).unwrap();
         assert!(b.ends_with(&[0, 0]));
         assert_eq!(
             env_vars(&b),
-            vec!["=C:=C:\\x".to_string(), "ALLUSERSPROFILE=C:\\ProgramData".into(), format!("CLAUDE_CONFIG_DIR={SONDA}"), "Path=C:\\bin".into()]
+            vec!["=C:=C:\\x".to_string(), "ALLUSERSPROFILE=C:\\ProgramData".into(), format!("CLAUDE_CONFIG_DIR={PROBE}"), "Path=C:\\bin".into()]
         );
         let none = env_block(base(), "CLAUDE_CONFIG_DIR", None).unwrap();
         assert!(!env_vars(&none).iter().any(|v| v.to_uppercase().starts_with("CLAUDE_CONFIG_DIR=")));
@@ -563,8 +566,8 @@ mod tests {
     #[test]
     fn plan_wt_exact_and_decoded() {
         let home = Path::new("C:\\Users\\J\u{e1}n Nov\u{e1}k");
-        let l = plan(&wt(), Some(Path::new(SONDA)), home, Program::Claude, base()).unwrap();
-        let script = "$env:CLAUDE_CONFIG_DIR = 'C:\\Users\\J\u{e1}n Nov\u{e1}k\\sonda \u{10d} 1\\.claude-o\u{2019}\u{2019}neil'\nSet-Location -LiteralPath 'C:\\Users\\J\u{e1}n Nov\u{e1}k'\n$env:NoDefaultCurrentDirectoryInExePath = '1'\ncmd.exe /d /c claude\n";
+        let l = plan(&wt(), Some(Path::new(PROBE)), home, Program::Claude, base()).unwrap();
+        let script = "$env:CLAUDE_CONFIG_DIR = 'C:\\Users\\J\u{e1}n Nov\u{e1}k\\probe \u{10d} 1\\.claude-o\u{2019}\u{2019}neil'\nSet-Location -LiteralPath 'C:\\Users\\J\u{e1}n Nov\u{e1}k'\n$env:NoDefaultCurrentDirectoryInExePath = '1'\ncmd.exe /d /c claude\n";
         let b64 = encode_script(script);
         assert_eq!(
             l.cmdline,
@@ -577,7 +580,7 @@ mod tests {
         assert_eq!(args[0], "C:\\Users\\J\u{e1}n\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe");
         assert_eq!(decode_b64_utf16(&args[8]), script);
         // nothing typed by the user is in the command line itself, only base64
-        assert!(!l.cmdline.contains("sonda") && !l.cmdline.contains("neil") && !l.cmdline.contains(';'));
+        assert!(!l.cmdline.contains("probe") && !l.cmdline.contains("neil") && !l.cmdline.contains(';'));
         assert!(!l.new_console);
         assert_eq!(l.cwd, home);
     }
@@ -586,9 +589,9 @@ mod tests {
     fn plan_powershell_env_not_in_cmdline() {
         let ps = Terminal::PowerShell(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into());
         let home = Path::new("C:\\Users\\J\u{e1}n Nov\u{e1}k");
-        let l = plan(&ps, Some(Path::new(SONDA)), home, Program::Claude, base()).unwrap();
+        let l = plan(&ps, Some(Path::new(PROBE)), home, Program::Claude, base()).unwrap();
         assert_eq!(l.cmdline, r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoExit -NoProfile -Command cmd.exe /d /c claude");
-        assert!(env_vars(&l.env).contains(&format!("CLAUDE_CONFIG_DIR={SONDA}")));
+        assert!(env_vars(&l.env).contains(&format!("CLAUDE_CONFIG_DIR={PROBE}")));
         assert_eq!(l.cwd, home);
         assert!(l.new_console);
         // a path with a space is quoted for CreateProcessW
@@ -766,7 +769,7 @@ mod tests {
             terms.push(Terminal::PowerShell(powershell.clone()));
         }
         for (k, t) in terms.iter().enumerate() {
-            let dir = std::env::temp_dir().join("trayhawk").join(format!("sonda \u{10d} 1 {k}"));
+            let dir = std::env::temp_dir().join("trayhawk").join(format!("probe \u{10d} 1 {k}"));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let value = dir.join(".claude-o’neil");

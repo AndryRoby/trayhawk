@@ -767,7 +767,7 @@ mod tests {
     #[test]
     fn create_account_dir_and_new_account_without_projects() {
         let root = std::env::temp_dir().join("trayhawk").join(format!("acc-new-{}", std::process::id()));
-        let home = root.join("sonda \u{10d} 1");
+        let home = root.join("probe \u{10d} 1");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&home).unwrap();
         let (d, created) = create_account_dir(&home, "work").unwrap();
